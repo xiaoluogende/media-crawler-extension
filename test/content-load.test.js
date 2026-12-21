@@ -106,7 +106,13 @@ function makeDom(opts) {
       if (sel === 'script[type="application/ld+json"]') return ldScripts;
       return [];
     },
-    addEventListener: function () {},
+    _docListeners: {},
+    addEventListener: function (type, fn) {
+      (this._docListeners[type] = this._docListeners[type] || []).push(fn);
+    },
+    _fire: function (type, evt) {
+      (this._docListeners[type] || []).forEach(function (fn) { fn(evt); });
+    },
     createElement: function (t) { return makeEl(t); },
     _setAll: function (v) { all = v; },
     // 就地改，因为 querySelectorAll 是把 marked 这个数组的引用直接返回的。
@@ -620,6 +626,42 @@ pref._mainPost({
 assert.strictEqual(pref.__mcPageName(), 'feed 给的文案',
   'desc 后到时名字要立刻更新，不能等下次换片');
 
+// ---------- 23b. v2.15.4：抖音精选页（/jingxuan 网格）当前视频识别 ----------
+// 精选页没有 [data-e2e="feed-active-video"] 锚点，地址栏也不带 id：
+//   - 鼠标停在卡片上（卡片预览自动播放；hover 粘性）→ 认这张卡片的 /video/<id>
+//   - 卡片里正在播的预览 <video> 所在卡片
+//   - 弹层地址 ?modal_id=<id> / 详情页 /video/<id>
+var JX_ID = '7700000000000007001';
+var jx = loadBundle({ title: '抖音精选电脑版 - 抖音旗下优质视频平台' },
+  'https://www.douyin.com/jingxuan');
+assert.strictEqual(jx._pageInfos[0].awemeId, '', '精选页首屏还没 hover：当前视频为空');
+// 造一张卡片：外层 div，里面一个指向 /video/<id> 的链接
+var jxLink = makeEl('a', { href: '/video/' + JX_ID });
+var jxCard = makeEl('div');
+jxCard.querySelectorAll = function (sel) {
+  if (sel === 'a[href*="/video/"]') return [jxLink];
+  return [];
+};
+jxLink.parentElement = jxCard;
+var jxInner = makeEl('div');
+jxInner.parentElement = jxCard;
+jx.document._fire('mouseover', { target: jxInner });
+jx._tick();
+var jxLast = jx._pageInfos[jx._pageInfos.length - 1];
+assert.strictEqual(jxLast.awemeId, JX_ID, 'hover 卡片 → 当前视频是这张卡片的 /video/<id>');
+// 扫一次：context 里也带当前卡片 id
+// （在后面的 promise 链里断言）
+var jxScanP = jx._scan();
+
+// 弹层地址带 modal_id → 直接取它
+var jxModal = loadBundle({ title: '抖音精选' },
+  'https://www.douyin.com/jingxuan?modal_id=' + JX_ID);
+assert.strictEqual(jxModal._pageInfos[0].awemeId, JX_ID, '精选页弹层地址 modal_id → 当前视频');
+
+// 详情页 /video/<id> → 路径里的 id
+var jxVideo = loadBundle({ title: '抖音' }, 'https://www.douyin.com/video/' + JX_ID);
+assert.strictEqual(jxVideo._pageInfos[0].awemeId, JX_ID, '/video/<id> 路径 → 当前视频');
+
 // ---------- 24. v2.15.1：详情接口解析 + 字节校验 ----------
 // 按 aweme_id 现取 detail：标题与可用地址同源（解决"标题对、内容是后面几条"），
 // 地址来自详情接口而不是 feed 列表（feed 的 play_addr 直接 GET 会 403）。
@@ -669,7 +711,10 @@ assert.strictEqual(s.__mcDyLooksMedia(exactBuf('<!DOCTYPE html><html>403</html>'
 assert.strictEqual(s.__mcDyLooksMedia(exactBuf('Forbidden: expired'), 'video/mp4'), false, '纯文本拒绝（即使 content-type 写 video）');
 assert.strictEqual(s.__mcDyLooksMedia(MP4H, 'text/plain'), false, 'text/* 一律拒绝');
 
-return feed._scan();
+return jxScanP.then(function (jxScan) {
+  assert.strictEqual(jxScan.context.awemeId, JX_ID, '精选页 scan 的 context 带当前卡片 id');
+  return feed._scan();
+});
 }).then(function (feedScan) {
   assert.strictEqual(feedScan.context.awemeId, AWEME_B, 'scan 的上下文里也有当前视频 id');
   return bili._scan();

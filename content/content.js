@@ -971,7 +971,124 @@
   // 这是实测出来的，页面上唯一一处确定性的"当前视频"标记。我曾经用 <video> 的
   // currentSrc 当身份令牌，**那是错的**：抖音走 `video.srcObject = MediaSource`，
   // 页面上 4 个 <video> 的 currentSrc 全是空字符串，令牌恒为空，一次都没触发过。
+  // ---------- 抖音精选页（/jingxuan 网格） ----------
+  //
+  // 推荐流是一屏一条：DOM 上有唯一的 [data-e2e="feed-active-video"][data-e2e-vid]。
+  // 精选页是**网格**：一屏十几张卡片、每张都是独立视频，没有那个锚点，地址栏也不带
+  // id（点开某张卡片后才会有 ?modal_id=… 或 /video/<id>）。所以"当前视频"从卡片认：
+  //   - 鼠标停在卡片上（卡片预览会自动播放；hoverCard 是粘性的，鼠标移开去点扩展图标
+  //     不会把身份丢掉）；
+  //   - 卡片里正在播的预览 <video> 所在的卡片；
+  //   - 地址里的 modal_id / /video/<id> / /note/<id>。
+  // 认出 id 之后下载走的仍是详情接口（dyDetail），标题/地址同源，不需要 feed 映射。
+  var hoverCard = { id: '', el: null };
+
+  function isDouyinHost() {
+    try { return /(?:^|\.)douyin\.com$/i.test(location.hostname); } catch (e) { return false; }
+  }
+
+  function isJingxuanPage() {
+    try { return isDouyinHost() && /^\/jingxuan(?:\/|$)/i.test(location.pathname); } catch (e) { return false; }
+  }
+
+  function awemeIdFromHref(href) {
+    var s = String(href || '');
+    var m = s.match(/\/(?:video|note)\/(\d{15,25})/);
+    if (m) return m[1];
+    m = s.match(/[?&]modal_id=(\d{15,25})/);
+    return m ? m[1] : '';
+  }
+
+  // 从卡片里的某个节点往上，找到"只包含这一张卡片"的容器（含正文）
+  function cardRootOf(hit) {
+    var node = hit;
+    var hops = 0;
+    while (node && node.parentElement && hops++ < 4) {
+      var p = node.parentElement;
+      if (!p.querySelectorAll) break;
+      var links = p.querySelectorAll('a[href*="/video/"]');
+      if (!links || links.length !== 1) break;
+      node = p;
+    }
+    return node;
+  }
+
+  // 从鼠标所在元素往上认它属于哪张视频卡片
+  function cardInfoOf(node) {
+    var el = node;
+    var hops = 0;
+    while (el && hops++ < 12) {
+      if (el.getAttribute) {
+        var vid = el.getAttribute('data-e2e-vid') || el.getAttribute('data-aweme-id') || '';
+        if (/^\d{15,25}$/.test(vid)) return { id: vid, el: cardRootOf(el) };
+        var href = el.getAttribute('href') || el.href || '';
+        var id = awemeIdFromHref(href);
+        if (id) return { id: id, el: cardRootOf(el) };
+      }
+      el = el.parentElement;
+    }
+    // 卡片外层是 <div>（链接只是它里面的一个 <a>）：只有"里面只有一个视频链接"
+    // 的祖先才算这张卡片的 —— 否则会爬到整个列表容器，认成别的卡片。
+    el = node;
+    hops = 0;
+    while (el && hops++ < 8) {
+      if (el.querySelectorAll) {
+        var links = el.querySelectorAll('a[href*="/video/"]');
+        if (links && links.length === 1) {
+          var l = links[0];
+          var id2 = awemeIdFromHref((l && l.getAttribute && l.getAttribute('href')) || (l && l.href) || '');
+          if (id2) return { id: id2, el: el };
+        }
+        // 没有 /video/ 链接、只有内嵌的 data-e2e-vid：容器里恰好一个才算
+        if (!links || !links.length) {
+          var marked = el.querySelectorAll('[data-e2e-vid],[data-aweme-id]');
+          if (marked && marked.length === 1 && marked[0].getAttribute) {
+            var id3 = marked[0].getAttribute('data-e2e-vid') || marked[0].getAttribute('data-aweme-id') || '';
+            if (/^\d{15,25}$/.test(id3)) return { id: id3, el: el };
+          }
+        }
+      }
+      el = el.parentElement;
+    }
+    return null;
+  }
+
+  function activeCardAwemeId() {
+    // 1) 正在播的预览卡片
+    try {
+      var vids = document.querySelectorAll('video');
+      for (var i = 0; i < vids.length; i++) {
+        var v = vids[i];
+        if (!v || v.paused || !(v.readyState > 0)) continue;
+        var c = cardInfoOf(v);
+        if (c && c.id) return c.id;
+      }
+    } catch (e) {}
+    // 2) 鼠标停留过的卡片（粘性）
+    return hoverCard.id || '';
+  }
+
+  try {
+    document.addEventListener('mouseover', function (e) {
+      if (!isJingxuanPage()) return;
+      var c = cardInfoOf(e && e.target);
+      if (!c || !c.id) return;
+      if (hoverCard.id !== c.id) hoverCard = { id: c.id, el: c.el || null };
+      else if (c.el && c.el !== hoverCard.el) hoverCard.el = c.el;
+    }, true);
+  } catch (e) {}
+
   function activeAwemeId() {
+    if (isDouyinHost()) {
+      try {
+        var u = new URL(location.href);
+        var mm = u.pathname.match(/\/(?:video|note)\/(\d{15,25})/);
+        if (mm) return mm[1];
+        var modal = u.searchParams.get('modal_id');
+        if (modal && /^\d{15,25}$/.test(modal)) return modal;
+      } catch (e) {}
+    }
+    if (isJingxuanPage()) return activeCardAwemeId();
     try {
       var el = document.querySelector('[data-e2e="feed-active-video"]');
       return (el && el.getAttribute('data-e2e-vid')) || '';

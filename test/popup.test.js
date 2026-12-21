@@ -644,6 +644,37 @@ settle().then(function () {
     assert.strictEqual(job14.msg.awemeId, CUR14, '按卡片自己的 awemeId 取详情');
   });
 }).then(function () {
+  // ---------- 15. v2.15.4：精选页没有抓到媒体时，也给「当前视频」卡片 ----------
+  // 精选页是网格，没有 feed-active-video 锚点；内容脚本靠 hover 卡片认出 id 后
+  // 报给弹窗。即使还没抓到任何媒体，也要给一张卡片，点了走详情接口下载。
+  var JX_ID15 = '7700000000000007015';
+  var app15 = boot({
+    pageUrl: 'https://www.douyin.com/jingxuan',
+    currentAwemeId: JX_ID15,
+    context: { noteId: '', awemeId: JX_ID15, since: 0 },
+    media: []
+  });
+  return settle().then(function () {
+    var html15 = app15.programList._html;
+    assert.ok(/data-act="muxed"/.test(html15), '精选页即使没抓到媒体，也要出当前视频卡片');
+    assert.ok(/当前视频/.test(html15), '卡片标题标出当前视频');
+    var fakeCard = makeEl('div');
+    fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? '0' : null; };
+    var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? 'muxed' : null; } };
+    var target = {
+      closest: function (sel) {
+        if (sel === 'button[data-act]') return btn;
+        if (sel === '.program-card') return fakeCard;
+        return null;
+      }
+    };
+    app15.programList._listeners.click({ target: target, stopPropagation: function () {} });
+    var job15 = app15.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
+    assert.ok(job15, '点击后应该发出下载任务');
+    assert.strictEqual(job15.msg.mode, 'dyDetail', '精选页当前视频走详情接口');
+    assert.strictEqual(job15.msg.awemeId, JX_ID15, '按 hover 卡片的 awemeId 取详情');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');

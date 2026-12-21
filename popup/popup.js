@@ -455,6 +455,28 @@
     // 每张卡片的 playing 都还是 undefined，这一路判据就等于没有。
     list.forEach(function (g) { g.playing = isPlaying(g.items); });
     keepOnlyMainProgram(list);
+    // 抖音精选页（/jingxuan 网格）等场景：当前视频已经认出来了（内容脚本报的
+    // awemeId），但页面还没抓到它的媒体（或 feed 没覆盖到）。仍然给一张
+    // 「当前视频」卡片 —— 点下载走详情接口（按 awemeId 现取标题和可用地址）。
+    if (isDouyinPageUrl(currentTabUrl) && pageContext.awemeId) {
+      var wantId = String(pageContext.awemeId);
+      // 只有一条节目卡片都没有时才补这张合成卡片（已有卡片时沿用原卡片，
+      // 点它的下载动作同样会被路由到详情接口）
+      if (!list.length) {
+        list.unshift({
+          id: 'dy:' + wantId,
+          synthetic: true,
+          items: [],
+          videos: [],
+          audios: [],
+          video: null,
+          audio: null,
+          rawTitle: '当前视频',
+          title: '当前视频',
+          timestamp: Date.now()
+        });
+      }
+    }
     disambiguateTitles(list);
     list.sort(function (a, b) {
       if (!!a.pickWhy !== !!b.pickWhy) return a.pickWhy ? -1 : 1;   // 认出来的那条排最前
@@ -821,6 +843,19 @@
         '<div class="program-actions">' +
           '<button class="btn btn-accent btn-sm" data-act="gallery">下载全部图片（打包 zip）</button>' +
           '<button class="btn btn-outline btn-sm" data-act="gallery-copy">复制全部链接</button>' +
+        '</div>' +
+        '<div class="job-progress hidden"><div class="progress-bar"><div class="progress-fill"></div></div><span class="job-progress-text"></span></div>' +
+      '</div>';
+      return html;
+    }
+    // 抖音当前视频（精选页 / 还没抓到媒体）：只给一个「下载完整视频」，
+    // 点它按 awemeId 现取详情接口（标题与可用地址同源）。
+    if (g.synthetic) {
+      html += cardOpen(g, idx) +
+        '<div class="program-title">' + escHtml(g.title) + '</div>' +
+        '<div class="program-badges"><span class="badge badge-video">抖音 · 按视频 id 获取</span></div>' +
+        '<div class="program-actions">' +
+          '<button class="btn btn-accent btn-sm" data-act="muxed">下载完整视频</button>' +
         '</div>' +
         '<div class="job-progress hidden"><div class="progress-bar"><div class="progress-fill"></div></div><span class="job-progress-text"></span></div>' +
       '</div>';
