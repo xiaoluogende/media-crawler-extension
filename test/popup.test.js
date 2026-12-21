@@ -125,6 +125,7 @@ var V_SMALL = 'https://v3-web.douyinvod.com/bbb/2222/video/tos/cn/small.mp4'; //
 function boot(opts) {
   opts = opts || {};
   var doc = makeDocument();
+  var tabSent = [];
   var intervals = [];
 
   var sandbox = {
@@ -155,6 +156,7 @@ function boot(opts) {
       tabs: {
         query: function (q, cb) { cb([{ id: 1, url: opts.pageUrl || 'https://www.douyin.com/?recommend=1' }]); },
         sendMessage: function (tabId, msg, cb) {
+          tabSent.push({ tabId: tabId, msg: msg });
           if (msg.action === 'ping') { cb({ ok: true }); return; }
           if (msg.action === 'scan') {
             cb({ media: [], playing: opts.playing || [],
@@ -182,6 +184,7 @@ function boot(opts) {
   });
   return {
     sandbox: sandbox, doc: doc, opts: opts,
+    tabSent: tabSent,
     programList: doc.getElementById('program-list'),
     // 手动催一次 popup 的轮询（startPolling 注册的那个回调）
     poll: function () { intervals.forEach(function (fn) { fn(); }); }
@@ -559,6 +562,44 @@ settle().then(function () {
     assert.ok(!/data-act="merge"/.test(html), '不能逼着走合并（抖音合并必失败）');
   });
 }).then(function () {
+  // ---------- 13. 抖音下载走详情接口（按当前 awemeId 现取权威地址）----------
+  // feed 列表里的 play_addr 直接 GET 会 403；详情接口的标题和可用地址同源，
+  // 所以点「下载完整视频」发的是 dyDetail 任务（带当前 awemeId），而不是旧的 raw URL。
+  var CUR13 = '7721000000000000013';
+  var TOK13 = 'oDETAILTEST0123456789abcd';
+  var V13 = 'https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + TOK13 + '/?a=6383';
+  var app13 = boot({
+    currentAwemeId: CUR13,
+    awemeMap: (function () { var m = {}; m[TOK13] = CUR13; return m; })(),
+    context: { noteId: '', awemeId: CUR13, since: 0 },
+    media: [
+      Object.assign(muxed(V13, 12, [ago(80)]), {
+        pageTitle: '详情标题测试', origin: 'aweme',
+        groupId: 'dy:' + CUR13, awemeAtCapture: CUR13, awemeToken: TOK13
+      })
+    ]
+  });
+  return settle().then(function () {
+    var html13 = app13.programList._html;
+    assert.ok(/data-act="muxed"/.test(html13), '当前视频出一张完整视频卡片');
+    var fakeCard = makeEl('div');
+    fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? '0' : null; };
+    var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? 'muxed' : null; } };
+    var target = {
+      closest: function (sel) {
+        if (sel === 'button[data-act]') return btn;
+        if (sel === '.program-card') return fakeCard;
+        return null;
+      }
+    };
+    app13.programList._listeners.click({ target: target, stopPropagation: function () {} });
+    var job13 = app13.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
+    assert.ok(job13, '点击后应该发出下载任务');
+    assert.strictEqual(job13.msg.mode, 'dyDetail', '抖音下载走详情接口任务（标题与地址同源）');
+    assert.strictEqual(job13.msg.awemeId, CUR13, '按当前视频 awemeId 现取详情');
+    assert.ok(!job13.msg.url, '不再把 feed 里的 play_addr 直接交给下载（会 403）');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');
@@ -567,6 +608,7 @@ settle().then(function () {
   console.log('  卡片标题取 feed 的 desc（最可信 + 最新），不用 items[0]');
   console.log('  没有映射时只信 feed 条目，不掺按时间猜的');
   console.log('  抖音 feed 的完整文件不被"有独立音频轨"否定，走单文件下载');
+  console.log('  抖音下载走 detail 接口任务（按 awemeId 现取标题+可用地址）');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

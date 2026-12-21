@@ -620,6 +620,55 @@ pref._mainPost({
 assert.strictEqual(pref.__mcPageName(), 'feed 给的文案',
   'desc 后到时名字要立刻更新，不能等下次换片');
 
+// ---------- 24. v2.15.1：详情接口解析 + 字节校验 ----------
+// 按 aweme_id 现取 detail：标题与可用地址同源（解决"标题对、内容是后面几条"），
+// 地址来自详情接口而不是 feed 列表（feed 的 play_addr 直接 GET 会 403）。
+var dyDetail = {
+  aweme_detail: {
+    aweme_id: '7700000000000009001',
+    desc: 'desc 文案 #标签',
+    preview_title: '详情标题  #测试',
+    video: {
+      play_addr: { url_list: ['https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oPLAY/?a=1'] },
+      play_addr_h264: { url_list: ['https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oH264/?a=1'] },
+      play_addr_265: { url_list: ['https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/o265/?a=1'] },
+      bit_rate: [
+        { gear_name: 'normal_540_0', play_addr: { url_list: ['https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oBR0/?a=1'] } },
+        { gear_name: 'normal_720_0', play_addr: { url_list: ['https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oBR1/?a=1'] } }
+      ]
+    },
+    music: { play_url: { url_list: ['https://sf3-cdn-tos.douyinstatic.com/obj/ies-music/abc.mp3'] } }
+  }
+};
+var di = s.__mcDyDetailInfo(dyDetail);
+assert.strictEqual(di.title, '详情标题 #测试', '标题取 preview_title（没有才用 desc）');
+assert.ok(di.urls.length === 5, '五个候选地址都要收进来');
+assert.ok(/oH264/.test(di.urls[0]), 'h264 排第一（兼容性最好）');
+assert.ok(/oPLAY/.test(di.urls[1]), 'play_addr（auto）第二');
+assert.ok(/o265/.test(di.urls[2]), '265 第三');
+assert.ok(/oBR0/.test(di.urls[3]) && /oBR1/.test(di.urls[4]), 'bit_rate 各档排在后面');
+var diJump = s.__mcDyDetailInfo({
+  aweme_detail: {
+    aweme_id: '1', desc: 'x',
+    video: { play_addr: { url_list: ['https://www.douyin.com/aweme/v1/play/?video_id=abc',
+      'https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oOK/?a=1'] } }
+  }
+});
+assert.strictEqual(diJump.urls.length, 1, '跳转接口地址要被过滤掉');
+assert.strictEqual(s.__mcDyDetailInfo({ status_msg: 'blocked' }), null, '没有 aweme_detail 时返回 null');
+
+function exactBuf(str) {
+  var b = Buffer.from(str, 'utf8');
+  var out = new Uint8Array(b.length);
+  for (var i = 0; i < b.length; i++) out[i] = b[i];
+  return out.buffer;
+}
+var MP4H = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]).buffer;
+assert.strictEqual(s.__mcDyLooksMedia(MP4H, 'video/mp4'), true, 'ftyp 头 + video/mp4 → 媒体');
+assert.strictEqual(s.__mcDyLooksMedia(exactBuf('<!DOCTYPE html><html>403</html>'), 'text/html'), false, 'HTML 拒绝');
+assert.strictEqual(s.__mcDyLooksMedia(exactBuf('Forbidden: expired'), 'video/mp4'), false, '纯文本拒绝（即使 content-type 写 video）');
+assert.strictEqual(s.__mcDyLooksMedia(MP4H, 'text/plain'), false, 'text/* 一律拒绝');
+
 return feed._scan();
 }).then(function (feedScan) {
   assert.strictEqual(feedScan.context.awemeId, AWEME_B, 'scan 的上下文里也有当前视频 id');

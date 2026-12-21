@@ -620,6 +620,22 @@
   // localStorage 读取，代价可以忽略。
   if (dyDebug) setInterval(dyPanel, 2000);
 
+  // 抖音作品详情接口：按 aweme_id 现取一份权威数据（标题 + 当前可用的播放地址）。
+  // 必须在页面 MAIN world 里发：同源、带 cookie。实测 feed 列表里的 play_addr 直接
+  // GET 会 403，而 detail 接口返回的是当前可用的签名地址（参考「阿抖」插件的做法）。
+  function fetchDetail(requestId, awemeId) {
+    var url = 'https://www.douyin.com/aweme/v1/web/aweme/detail/?aid=6383&version_code=190500&aweme_id=' +
+      encodeURIComponent(String(awemeId || ''));
+    fetch(url, { credentials: 'include' }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      post({ __MC_TYPE__: 'MC_DETAIL_RESULT', requestId: requestId, ok: true, data: data });
+    }).catch(function (e) {
+      post({ __MC_TYPE__: 'MC_DETAIL_RESULT', requestId: requestId, ok: false, error: String(e && e.message || e) });
+    });
+  }
+
   window.addEventListener('message', function (event) {
     if (event.source !== window || !event.data) return;
     var d = event.data;
@@ -634,6 +650,9 @@
         break;
       case 'MC_FETCH':
         fetchBytes(d.requestId, d.url, { credentials: d.credentials, range: d.range });
+        break;
+      case 'MC_DETAIL':
+        fetchDetail(d.requestId, d.awemeId);
         break;
       case 'MC_SAVE':
         saveBytes(d.requestId, d.filename, d.buffer, d.mime);

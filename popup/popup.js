@@ -1036,8 +1036,18 @@
       }
       return;
     }
-    // 抖音混流短视频：直接存整条流，不做任何合并
+    // 抖音混流短视频：按当前视频 id 现取详情接口的权威地址再下载
+    // （feed 列表里的 play_addr 直接 GET 会 403；详情接口的标题和地址同源）。
     if (act === 'muxed') {
+      if (isDouyinCdn(g.video.url) && pageContext.awemeId) {
+        startJob('muxed-' + Date.now(), {
+          mode: 'dyDetail',
+          awemeId: pageContext.awemeId,
+          base: fileBase(g.rawTitle || g.title),
+          title: g.rawTitle || g.title
+        }, card);
+        return;
+      }
       startJob('muxed-' + Date.now(), {
         mode: 'raw',
         url: g.video.url,
@@ -1158,6 +1168,16 @@
       directDownload(item.url, filename);
       return;
     }
+    // 抖音 feed 条目（play_addr）同样走详情接口：标题与可用地址同源
+    if (item.origin === 'aweme' && pageContext.awemeId) {
+      startJob('raw-' + Date.now(), {
+        mode: 'dyDetail',
+        awemeId: pageContext.awemeId,
+        base: fileBase(item.pageTitle || ''),
+        title: item.pageTitle || ''
+      }, null);
+      return;
+    }
     var jobId = 'raw-' + Date.now();
     startJob(jobId, { mode: 'raw', url: item.url, filename: filename, expectedSize: item.size || 0 }, null);
   }
@@ -1171,6 +1191,10 @@
 
   function queueHost(u) {
     try { return new URL(u).host; } catch (e) { return ''; }
+  }
+
+  function isDouyinCdn(url) {
+    try { return /(?:^|\.)douyinvod\.com$/i.test(new URL(String(url || '')).hostname); } catch (e) { return false; }
   }
 
   function shouldQueue(payload) {

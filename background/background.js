@@ -1424,6 +1424,31 @@ if (chrome.downloads && chrome.downloads.onChanged) {
   });
 }
 
+// --- 抖音 CDN 的 Referer（动态 DNR 规则）---
+// 参考「阿抖」插件的做法：后台启动时用 updateDynamicRules 给 douyinvod 的请求
+// 设 Referer: https://www.douyin.com/。页面上下文 fetch 靠它 + 详情接口给的新鲜
+// 地址才能拿到视频字节（缺 Referer 会被 CDN 403）。
+try {
+  if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateDynamicRules) {
+    chrome.declarativeNetRequest.getDynamicRules(function (rules) {
+      void chrome.runtime.lastError;
+      var ids = (rules || []).map(function (r) { return r.id; });
+      chrome.declarativeNetRequest.updateDynamicRules({
+        removeRuleIds: ids,
+        addRules: [{
+          id: 1,
+          priority: 1,
+          action: {
+            type: 'modifyHeaders',
+            requestHeaders: [{ header: 'Referer', operation: 'set', value: 'https://www.douyin.com/' }]
+          },
+          condition: { urlFilter: '*://*.douyinvod.com/*' }
+        }]
+      }, function () { void chrome.runtime.lastError; });
+    });
+  }
+} catch (e) {}
+
 // --- Cleanup ---
 chrome.tabs.onRemoved.addListener(function (tabId) {
   delete mediaStore[tabId];

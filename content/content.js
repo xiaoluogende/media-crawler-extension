@@ -1185,7 +1185,9 @@
 
     var hrefChanged = location.href !== pageCtx.href;
     var aweme = activeAwemeId();
-    var awemeChanged = !!aweme && !!lastAweme && aweme !== lastAweme;
+    // '' → 有值 也算换片：document_start 时锚点还没渲染，lastAweme 是 ''。
+    // 旧写法要求 lastAweme 非空，第一条视频的 id 永远报不上去（拿不到详情接口要用的 id）。
+    var awemeChanged = !!aweme && aweme !== lastAweme;
     if (aweme) lastAweme = aweme;
     var token = playingToken();
     var tokenChanged = !!token && !!lastToken && token !== lastToken;
@@ -1658,6 +1660,17 @@
       return;
     }
 
+    if (d.__MC_TYPE__ === 'MC_DETAIL_RESULT') {
+      var pd = pending[d.requestId];
+      if (pd && pd.type === 'detail') {
+        if (pd.timer) clearTimeout(pd.timer);
+        delete pending[d.requestId];
+        if (d.ok) pd.resolve(d.data);
+        else pd.reject(new Error(d.error || '详情接口失败'));
+      }
+      return;
+    }
+
     if (d.__MC_TYPE__ === 'MC_FETCH_RESULT') {
       var pf = pending[d.requestId];
       if (pf && pf.type === 'fetch') {
@@ -1738,6 +1751,125 @@
   // 媒体 CDN 的主机。对这些地址不能用页面内 fetch，见 jobRaw 里的注释。
   // 只针对抖音的 CDN：B站 的页面内 fetch 是通的，别把它一起改了。
   var CDN_HOST = /(?:^|\.)(?:douyinvod\.com|douyinpic\.com|byteimg\.com)$/i;
+
+  // ---------- 抖音：按 aweme_id 现取详情（权威数据）----------
+  //
+  // 为什么不直接用 feed 列表里的 play_addr：实测那个地址直接 GET 会 403（三个通道
+  // 全 403），它不是当前可用的地址。detail 接口（页面同源、带 cookie）返回的
+  // aweme_detail 里，标题（preview_title/desc）和可用播放地址出自同一个对象 ——
+  // 标题和内容在源头就绑定，不会再出现"标题对、内容是后面几条"。
+  function douyinDetail(awemeId) {
+    if (!awemeId) return Promise.reject(new Error('缺少视频 id'));
+    var id = ++reqSeq;
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        if (pending[id]) { delete pending[id]; reject(new Error('详情接口无响应')); }
+      }, 15000);
+      pending[id] = { resolve: resolve, reject: reject, type: 'detail', timer: timer };
+      window.postMessage({ __MC_TYPE__: 'MC_DETAIL', requestId: id, awemeId: String(awemeId) }, '*');
+    });
+  }
+
+  // 从 detail 响应里取出：标题、候选视频地址（按兼容性排序）、音乐地址（可选）
+  function dyDetailInfo(data) {
+    var detail = data && (data.aweme_detail || data.detail || null);
+    if (!detail) return null;
+    var title = String(detail.preview_title || detail.desc || '').replace(/\s+/g, ' ').trim();
+    var v = detail.video || {};
+    var urls = [];
+    var seen = {};
+    function addAddr(addr) {
+      var list = (addr && (addr.url_list || addr.urlList)) || [];
+      for (var i = 0; i < list.length; i++) {
+        var u = String(list[i] || '');
+        if (!u || seen[u]) continue;
+        if (!/^https?:\/\//i.test(u)) continue;
+        if (/\/aweme\/v\d+\/(?:play|web)\b/i.test(u)) continue;
+        seen[u] = 1;
+        urls.push(u);
+      }
+    }
+    // 顺序：h264（兼容性最好）→ auto（play_addr）→ 265 → 各清晰度档
+    addAddr(v.play_addr_h264); addAddr(v.play_addr); addAddr(v.play_addr_265);
+    var br = v.bit_rate || [];
+    for (var bi = 0; bi < br.length && bi < 4; bi++) addAddr(br[bi] && (br[bi].play_addr || br[bi].playAddr));
+    var audio = [];
+    var aSeen = {};
+    try {
+      var al = (detail.music && detail.music.play_url && (detail.music.play_url.url_list || [])) || [];
+      for (var ai = 0; ai < al.length; ai++) {
+        if (al[ai] && !aSeen[al[ai]]) { aSeen[al[ai]] = 1; audio.push(al[ai]); }
+      }
+    } catch (e) {}
+    return {
+      id: String(detail.aweme_id || ''),
+      title: title,
+      urls: urls,
+      audio: audio
+    };
+  }
+
+  // 抓回来的字节是不是媒体（网页/文本/缺文件头一律拒绝，绝不保存成 标题.txt）
+  function dyLooksLikeMedia(buf, contentType) {
+    var ct = String(contentType || '').toLowerCase();
+    if (/^text\/|application\/(?:json|xml|javascript|xhtml)/.test(ct)) return false;
+    if (!buf || buf.byteLength < 8) return false;
+    if (looksLikeMarkup(buf)) return false;
+    var u8 = new Uint8Array(buf);
+    function asc(off, str) {
+      if (off + str.length > u8.length) return false;
+      for (var i = 0; i < str.length; i++) if (u8[off + i] !== str.charCodeAt(i)) return false;
+      return true;
+    }
+    if (asc(4, 'ftyp') || asc(4, 'moof') || asc(4, 'styp') || asc(4, 'sidx') || asc(4, 'mdat') || asc(4, 'moov') || asc(4, 'free')) return true;
+    if (asc(0, 'ID3') || asc(0, 'RIFF') || asc(0, 'OggS') || asc(0, 'FLV') || asc(0, 'fLaC')) return true;
+    if (u8[0] === 0x1A && u8[1] === 0x45 && u8[2] === 0xDF && u8[3] === 0xA3) return true;
+    if (u8[0] === 0xFF && (u8[1] & 0xE0) === 0xE0) return true;
+    return false;
+  }
+
+  window.__mcDyDetailInfo = dyDetailInfo;
+  window.__mcDyLooksMedia = dyLooksLikeMedia;
+
+  function dySafeName(s) {
+    return String(s || '').replace(/[\\/:*?"<>|\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+
+  function jobDyDetail(job) {
+    report(job.id, 3, '正在获取视频信息…');
+    return douyinDetail(job.awemeId).then(function (data) {
+      var info = dyDetailInfo(data);
+      if (!info || !info.urls.length) {
+        throw new Error('详情接口没有返回可用的视频地址（可能需要登录，或接口被限制）');
+      }
+      var base = dySafeName(info.title) || dySafeName(job.base) || dySafeName(job.title) || 'douyin';
+      var filename = base + '.mp4';
+      var idx = 0;
+      function tryNext(lastErr) {
+        if (idx >= info.urls.length) {
+          return { ok: false, error: '所有候选地址都下载失败：' + (lastErr || '未知原因') };
+        }
+        var url = info.urls[idx++];
+        report(job.id, 8, '正在下载（候选 ' + idx + '/' + info.urls.length + '）…');
+        return fetchFull(url, 0, function (p) {
+          var pctv = p.total ? 10 + Math.min(78, (p.loaded / p.total) * 78) : (p.stage === 'connecting' ? 10 : 40);
+          report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total));
+        }).then(function (r) {
+          if (!dyLooksLikeMedia(r.buffer, r.contentType)) {
+            throw new Error('返回的不是媒体（像是网页/文本）');
+          }
+          if (!r.size) throw new Error('下载到 0 字节');
+          report(job.id, 92, '正在保存文件…');
+          return pageSave(job, filename, r.buffer, 'video/mp4').then(function () {
+            return { ok: true, mode: 'raw', filename: filename };
+          });
+        }).catch(function (err) {
+          return tryNext((err && err.message) || String(err));
+        });
+      }
+      return tryNext('');
+    });
+  }
 
   function jobRaw(job) {
     // 把主机名写进进度文案：下载失败时一眼就能看出用的是哪条地址 ——
@@ -2188,7 +2320,8 @@
       report(job.id, 1, '准备中…');
 
       var exec;
-      if (job.mode === 'merge') exec = jobMerge(job);
+      if (job.mode === 'dyDetail') exec = jobDyDetail(job);
+      else if (job.mode === 'merge') exec = jobMerge(job);
       else if (job.mode === 'hls') exec = jobHls(job);
       else if (job.mode === 'gallery') exec = jobGallery(job);
       else if (job.mode === 'ts') exec = jobTs(job);
