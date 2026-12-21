@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>Media Crawler - 下载引擎</title>
+</head>
+<body>
+  <!--
+    隐藏的 offscreen 文档：下载引擎跑在这里，不随标签页关闭而消失。
+    没有它的话，下载任务是在内容脚本里跑的 —— 用户一关页面，任务就跟着死了。
+  -->
+  <script src="../vendor/mp4box.min.js"></script>
+  <script src="../vendor/mcts.js"></script>
+  <script src="../content/muxer.js"></script>
+  <script src="../content/hls.js"></script>
+  <script src="offscreen.js"></script>
+</body>
+</html>

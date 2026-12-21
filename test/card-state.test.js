@@ -1,0 +1,136 @@
+// 节目卡片状态：已下载 → 金边；保存位置被取消 → 金边 + 「另存」（不用重新下载）。
+//
+// 两条来源：
+//   1. 队列任务（通用 HLS / 单文件）：task.cardKey 对应节目卡片；done → 已下载，
+//      saveCancelled → 待另存；重新保存成功 → 已下载；移除待另存任务 → 状态清掉
+//   2. 页面内任务（B站 / 抖音）：内容脚本用 <a download> 保存，后台靠
+//      chrome.downloads 的 onCreated / onChanged 观察结果；1.5 秒内没创建下载
+//      视为另存为窗口被取消
+//
+// Run: node test/card-state.test.js
+'use strict';
+
+var assert = require('assert');
+var H = require('./_harness.js');
+
+var h = H.boot();
+
+function tick() { return new Promise(function (r) { setImmediate(r); }); }
+function sent(pred) { return h.sent().filter(pred); }
+function offscreen(action) {
+  return sent(function (m) { return m.target === 'offscreen' && m.action === action; });
+}
+function cardState(tabId, key) {
+  var resp = h.mediaResponse(tabId);
+  return (resp && resp.cardStates && resp.cardStates[key]) || null;
+}
+function tabMsg(tabId, action) {
+  return h.tabSent().filter(function (x) { return x.tabId === tabId && x.msg && x.msg.action === action; });
+}
+
+(async function () {
+// ---------- 1. 队列任务完成 → 卡片金边（done） ----------
+var KEY1 = 'url:https://cdn.example.com/v1/index.m3u8';
+h.send({ action: 'queueEnqueue', task: {
+  id: 'c1', title: '视频C1', kind: 'hls', url: 'https://cdn.example.com/v1/index.m3u8',
+  base: 'C1', cardKey: KEY1, tabId: 7
+} });
+await tick(); await tick();
+assert.strictEqual(cardState(7, KEY1), null, '下载中不应标成已下载');
+h.send({ action: 'queueDone', taskId: 'c1', ok: true, filename: 'C1.mp4', fileSize: 1000 });
+var st1 = cardState(7, KEY1);
+assert.ok(st1 && st1.status === 'done', '队列任务完成后卡片应标成已下载');
+assert.strictEqual(st1.source, 'queue');
+assert.strictEqual(st1.taskId, 'c1');
+
+// ---------- 2. 队列任务：保存位置被取消 → 待另存 ----------
+var KEY2 = 'v:https://x/v2.m4s|a:https://x/a2.m4s';
+h.send({ action: 'queueEnqueue', task: {
+  id: 'c2', title: '视频C2', kind: 'hls', url: 'https://cdn.example.com/v2/index.m3u8',
+  base: 'C2', cardKey: KEY2, tabId: 7
+} });
+await tick(); await tick();
+h.send({ action: 'queueDone', taskId: 'c2', ok: false, saveCancelled: true, fileSize: 2000, filename: 'C2.mp4' });
+var st2 = cardState(7, KEY2);
+assert.ok(st2 && st2.status === 'unsaved', '取消保存后卡片应是「待另存」');
+assert.strictEqual(st2.source, 'queue');
+assert.strictEqual(st2.taskId, 'c2');
+
+// 重新保存成功 → 变回已下载
+h.send({ action: 'queueResave', id: 'c2' });
+await tick(); await tick();
+h.send({ action: 'queueDone', taskId: 'c2', ok: true, filename: 'C2.mp4', fileSize: 2000 });
+assert.strictEqual(cardState(7, KEY2).status, 'done', '另存成功后卡片应变成已下载');
+
+// ---------- 3. 移除「待另存」的队列任务 → 卡片状态清掉 ----------
+h.send({ action: 'queueEnqueue', task: {
+  id: 'c3', title: '视频C3', kind: 'hls', url: 'https://cdn.example.com/v3/index.m3u8',
+  base: 'C3', cardKey: 'url:https://cdn.example.com/v3/index.m3u8', tabId: 7
+} });
+await tick(); await tick();
+h.send({ action: 'queueDone', taskId: 'c3', ok: false, saveCancelled: true, fileSize: 3000 });
+assert.ok(cardState(7, 'url:https://cdn.example.com/v3/index.m3u8'), '待另存状态应在');
+h.send({ action: 'queueRemove', id: 'c3' });
+assert.strictEqual(cardState(7, 'url:https://cdn.example.com/v3/index.m3u8'), null,
+  '移除待另存任务后卡片上的另存选项应消失');
+
+// ---------- 4. 页面内任务（B站/抖音）：下载完成 → 已下载 ----------
+var KEY4 = 'v:https://x/bv-video.m4s|a:https://x/bv-audio.m4s';
+h.send({ action: 'saveWatch', key: KEY4, filename: 'B站视频.mp4' }, 8);
+h.downloadsCreated({ id: 101, url: 'blob:https://www.bilibili.com/abc', filename: 'C:\\Users\\x\\Downloads\\B站视频.mp4', state: 'in_progress' });
+assert.strictEqual(cardState(8, KEY4), null, '下载还没完成时先不标');
+h.downloadsChanged({ id: 101, state: { current: 'complete' } });
+var st4 = cardState(8, KEY4);
+assert.ok(st4 && st4.status === 'done', '页面内任务下载完成 → 卡片已下载');
+assert.strictEqual(st4.source, 'page');
+var results4 = tabMsg(8, 'saveWatchResult');
+assert.ok(results4.length >= 1 && results4[results4.length - 1].msg.ok === true,
+  '完成时应通知内容脚本释放 buffer');
+
+// ---------- 5. 页面内任务：另存为窗口被取消（interrupted USER_CANCELED）→ 待另存 ----------
+var KEY5 = 'v:https://x/bv2-video.m4s|a:https://x/bv2-audio.m4s';
+h.send({ action: 'saveWatch', key: KEY5, filename: 'B站视频2.mp4' }, 8);
+h.downloadsCreated({ id: 102, url: 'blob:https://www.bilibili.com/def', filename: 'C:\\Users\\x\\Downloads\\B站视频2.mp4', state: 'in_progress' });
+h.downloadsChanged({ id: 102, state: { current: 'interrupted' }, error: { current: 'USER_CANCELED' } });
+var st5 = cardState(8, KEY5);
+assert.ok(st5 && st5.status === 'unsaved', '用户取消另存为 → 卡片待另存');
+var results5 = tabMsg(8, 'saveWatchResult');
+var last5 = results5[results5.length - 1].msg;
+assert.strictEqual(last5.ok, false);
+assert.strictEqual(last5.cancelled, true);
+
+// ---------- 6. 扩展自己的保存（offscreen）不能被误配给页面任务 ----------
+var KEY6 = 'v:https://x/bv3-video.m4s|a:https://x/bv3-audio.m4s';
+h.send({ action: 'saveWatch', key: KEY6, filename: '页面任务.mp4' }, 8);
+h.send({ action: 'internalSaveBegin', filename: '队列任务.mp4' });
+h.downloadsCreated({ id: 201, url: 'blob:chrome-extension://abc/1', filename: 'C:\\Users\\x\\Downloads\\队列任务.mp4', state: 'in_progress' });
+h.downloadsChanged({ id: 201, state: { current: 'complete' } });
+assert.strictEqual(cardState(8, KEY6), null, '扩展自己的保存不能把页面任务标成已下载');
+h.send({ action: 'internalSaveEnd', filename: '队列任务.mp4' });
+// 真正的页面任务下载随后到达 → 正常绑定
+h.downloadsCreated({ id: 202, url: 'blob:https://www.bilibili.com/ghi', filename: 'C:\\Users\\x\\Downloads\\页面任务.mp4', state: 'in_progress' });
+h.downloadsChanged({ id: 202, state: { current: 'complete' } });
+assert.strictEqual(cardState(8, KEY6).status, 'done', '页面任务自己的下载完成后仍应标已下载');
+
+// ---------- 7. 另存为窗口取消、Chrome 连下载条目都没创建 → 1.5 秒后按待另存处理 ----------
+var KEY7 = 'v:https://x/bv4-video.m4s|a:https://x/bv4-audio.m4s';
+h.send({ action: 'saveWatch', key: KEY7, filename: 'B站视频3.mp4' }, 8);
+assert.strictEqual(cardState(8, KEY7), null, '刚开始还在等下载创建');
+await new Promise(function (r) { setTimeout(r, 1700); });
+var st7 = cardState(8, KEY7);
+assert.ok(st7 && st7.status === 'unsaved', '1.5 秒内没有创建下载 → 视为取消保存，卡片待另存');
+var results7 = tabMsg(8, 'saveWatchResult');
+assert.strictEqual(results7[results7.length - 1].msg.cancelled, true);
+
+// 超时之后下载其实完成了（用户在窗口里犹豫了一会儿才点保存）→ 升级成已下载
+h.downloadsCreated({ id: 301, url: 'blob:https://www.bilibili.com/jkl', filename: 'C:\\Users\\x\\Downloads\\B站视频3.mp4', state: 'in_progress' });
+h.downloadsChanged({ id: 301, state: { current: 'complete' } });
+assert.strictEqual(cardState(8, KEY7).status, 'done', '迟到的完成应把待另存升级成已下载');
+
+console.log('所有断言通过 ✔');
+console.log('  队列任务完成 → 卡片已下载；保存被取消 → 待另存；另存成功 → 已下载');
+console.log('  移除待另存任务 → 卡片状态清掉');
+console.log('  页面内任务：onCreated/onChanged 观察保存结果，取消或 1.5 秒无下载 → 待另存');
+console.log('  扩展自己的保存不会误配给页面任务；迟到的完成可把待另存升级成已下载');
+process.exit(0);
+})().catch(function (e) { console.error(e); process.exit(1); });
