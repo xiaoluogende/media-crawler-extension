@@ -38,8 +38,6 @@ function makeEl(tag) {
       toggle: function (c) { el._classes[c] ? delete el._classes[c] : (el._classes[c] = true); }
     },
     addEventListener: function (type, fn) { el._listeners[type] = fn; },
-    appendChild: function (c) { el.children.push(c); return c; },
-    removeChild: function (c) { var i = el.children.indexOf(c); if (i >= 0) el.children.splice(i, 1); return c; },
     querySelector: function () { return makeEl('div'); },
     querySelectorAll: function () { return []; },
     getAttribute: function () { return null; },
@@ -127,8 +125,6 @@ var V_SMALL = 'https://v3-web.douyinvod.com/bbb/2222/video/tos/cn/small.mp4'; //
 function boot(opts) {
   opts = opts || {};
   var doc = makeDocument();
-  var tabSent = [];
-  var runtimeSent = [];
   var intervals = [];
 
   var sandbox = {
@@ -144,16 +140,14 @@ function boot(opts) {
       runtime: {
         lastError: null,
         sendMessage: function (msg, cb) {
-          runtimeSent.push(msg);
           if (msg.action === 'getMedia') {
             var resp = { media: opts.media || [], awemeMap: opts.awemeMap || {} };
             // 现读，测试中途改 opts.currentAwemeId 就能模拟"用户刷到了下一条"
             if ('currentAwemeId' in opts) resp.currentAwemeId = opts.currentAwemeId;
-            if ('contextVersion' in opts) resp.contextVersion = opts.contextVersion;
             cb(resp);
             return;
           }
-          if (cb) cb({ success: true, ok: true });
+          if (cb) cb({ success: true });
         },
         onMessage: { addListener: function () {} },
         openOptionsPage: function () {}
@@ -161,13 +155,10 @@ function boot(opts) {
       tabs: {
         query: function (q, cb) { cb([{ id: 1, url: opts.pageUrl || 'https://www.douyin.com/?recommend=1' }]); },
         sendMessage: function (tabId, msg, cb) {
-          tabSent.push({ tabId: tabId, msg: msg });
           if (msg.action === 'ping') { cb({ ok: true }); return; }
           if (msg.action === 'scan') {
-            var scanResp = { media: [], playing: opts.playing || [],
-              context: opts.context || { noteId: '', awemeId: '', since: 0 } };
-            if ('contextVersion' in opts) scanResp.contextVersion = opts.contextVersion;
-            cb(scanResp);
+            cb({ media: [], playing: opts.playing || [],
+              context: opts.context || { noteId: '', awemeId: '', since: 0 } });
             return;
           }
           cb && cb({});
@@ -190,7 +181,7 @@ function boot(opts) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox, { filename: rel });
   });
   return {
-    sandbox: sandbox, doc: doc, opts: opts, tabSent: tabSent, runtimeSent: runtimeSent,
+    sandbox: sandbox, doc: doc, opts: opts,
     programList: doc.getElementById('program-list'),
     // 手动催一次 popup 的轮询（startPolling 注册的那个回调）
     poll: function () { intervals.forEach(function (fn) { fn(); }); }
@@ -202,21 +193,6 @@ function settle() {
   for (var i = 0; i < 6; i++) p = p.then(function () { return new Promise(function (r) { setImmediate(r); }); });
   return p;
 }
-// 模拟点击节目卡片上的按钮（data-act）
-function clickCard(app, gidx, act) {
-  var fakeCard = makeEl('div');
-  fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? String(gidx) : null; };
-  var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? act : null; } };
-  var target = {
-    closest: function (sel) {
-      if (sel === 'button[data-act]') return btn;
-      if (sel === '.program-card') return fakeCard;
-      return null;
-    }
-  };
-  app.programList._listeners.click({ target: target, stopPropagation: function () {} });
-}
-var clickCard21 = clickCard;
 function cards(html) { return (html.match(/data-act="muxed"/g) || []).length; }
 
 // ---------- 1. 长视频之后切到短视频，留下的必须是短视频 ----------
@@ -420,8 +396,8 @@ settle().then(function () {
                   assert.ok(!/30\.0MB|8\.0MB/.test(only.doc.getElementById('media-list')._html),
                     '上一个视频连一行都不留');
 
-                  // 映射没建立起来时：这些条目都是 UNKNOWN（身份未确认）——
-                  // v1.1 起身份优先于时间：**不再按时间猜着显示**，宁可等映射到达。
+                  // 映射没建立起来时（别的站点 / 接口变了 / 内容脚本没跑到）**什么都不做**，
+                  // 退回原来的行为 —— 绝不因为认不出来就把东西藏起来。
                   var noMap = boot({
                     media: scrolled,
                     awemeMap: {},
@@ -429,14 +405,10 @@ settle().then(function () {
                   });
                   return settle().then(function () {
                     var nh = noMap.programList._html;
-                    assert.ok(!/30\.0MB|68\.9MB/.test(nh),
-                      '身份未确认（UNKNOWN）的资源不进入当前视频卡片，也不按时间猜');
-                    assert.strictEqual(
-                      (noMap.doc.getElementById('media-list')._html.match(/data-idx="/g) || []).length, 0,
-                      '裸列表也不显示身份未确认的抖音资源');
-                    var eh = noMap.doc.getElementById('empty-hint').textContent;
-                    assert.ok(/等待视频归属|待确认/.test(eh),
-                      '要告诉用户在等归属信息，而不是一片空白 | hint=' + eh + ' | status=' + noMap.doc.getElementById('status-bar').textContent);
+                    assert.strictEqual(noMap.doc.getElementById('program-count').textContent, '（4）',
+                      '没有映射时不筛：四条各一张卡（退回老样子），但**一条都不藏**');
+                    assert.ok(/30\.0MB/.test(nh) && /68\.9MB/.test(nh),
+                      '认不出来时宁可多显示，也不猜着藏 —— 猜错的代价是下到别的视频');
 
                     // ---------- 10. 当前视频 id 每次轮询都要刷新 ----------
                     // 用户报的："视频卡片出现过一次之后就没有刷新了，点击清除之后
@@ -587,183 +559,6 @@ settle().then(function () {
     assert.ok(!/data-act="merge"/.test(html), '不能逼着走合并（抖音合并必失败）');
   });
 }).then(function () {
-  // ---------- 18. v1.1：conflict 条目不参与任何卡片 ----------
-  // 同一 token 被映射到两个不同的视频 → 后台标 conflict。这种条目不能显示、
-  // 更不能被下载（宁可不显示，也不能张冠李戴）。
-  var CUR18 = '7718000000000000018';
-  var CONFLICT_U = 'https://v3-web.douyinvod.com/video/tos/cn/tos-cn-ve-15/oCONFLICTV11TOKEN0000000001/media-video-hvc1/?a=1';
-  var GOOD_U = 'https://v3-web.douyinvod.com/video/tos/cn/tos-cn-ve-15/oGOODV11TOKEN00000000000001/?a=1';
-  var app18 = boot({
-    currentAwemeId: CUR18,
-    awemeMap: (function () { var m = {}; m['oGOODV11TOKEN00000000000001'] = CUR18; return m; })(),
-    media: [
-      Object.assign(muxed(GOOD_U, 9, [ago(70)]), {
-        pageTitle: '正常那条', origin: 'aweme', groupId: 'dy:' + CUR18, awemeAtCapture: CUR18
-      }),
-      Object.assign(muxed(CONFLICT_U, 44, [ago(60)]), {
-        pageTitle: '冲突那条', origin: 'network', ownership: 'conflict',
-        awemeExact: false, awemeAtCapture: '', groupId: 'dy:tok:oCONFLICTV11TOKEN0000000001'
-      })
-    ]
-  });
-  return settle().then(function () {
-    var h18 = app18.programList._html;
-    assert.ok(/9\.0MB/.test(h18), '身份确认的条目照常显示');
-    assert.ok(!/44\.0MB/.test(h18), 'conflict 条目不能进节目卡片');
-    assert.ok(!/44\.0MB/.test(app18.doc.getElementById('media-list')._html), 'conflict 条目也不能进裸列表');
-  });
-}).then(function () {
-  // ---------- 19. v1.1：旧上下文的扫描结果不能覆盖新状态 ----------
-  // 快速连滑时，前一条的异步扫描结果可能晚到 —— 它带的 contextVersion 比当前已知的
-  // 小，必须丢弃（而不是把新视频的卡片刷回上一条）。
-  var CUR19 = '7719000000000000019';
-  var app19 = boot({
-    currentAwemeId: CUR19,
-    context: { noteId: '', awemeId: CUR19, since: 0 },
-    contextVersion: 5,
-    media: [
-      Object.assign(muxed('https://v3-web.douyinvod.com/video/tos/cn/tos-cn-ve-15/oCTX19TOKEN000000000000001/?a=1', 11, [ago(70)]), {
-        pageTitle: '当前视频（版本 5）', origin: 'aweme', groupId: 'dy:' + CUR19, awemeAtCapture: CUR19
-      })
-    ]
-  });
-  return settle().then(function () {
-    assert.ok(/11\.0MB/.test(app19.programList._html), '初始上下文（版本 5）的卡片正常显示');
-    // 旧版本的扫描结果迟到：版本 3 < 5，且内容属于"上一条"
-    app19.opts.contextVersion = 3;
-    app19.opts.media = [
-      Object.assign(muxed('https://v3-web.douyinvod.com/video/tos/cn/tos-cn-ve-15/oCTX19TOKEN000000000000001/?a=1', 77, [ago(70)]), {
-        pageTitle: '旧上下文的视频', origin: 'aweme', groupId: 'dy:' + CUR19, awemeAtCapture: CUR19
-      })
-    ];
-    app19.doc.getElementById('btn-rescan')._listeners.click();
-    return settle().then(function () {
-      var h19 = app19.programList._html;
-      assert.ok(/11\.0MB/.test(h19), '旧上下文的扫描结果被丢弃：仍显示版本 5 的内容');
-      assert.ok(!/77\.0MB/.test(h19), '旧版本结果不能覆盖新状态');
-      // 新版本的扫描结果（6 > 5）正常应用
-      app19.opts.contextVersion = 6;
-      app19.doc.getElementById('btn-rescan')._listeners.click();
-      return settle().then(function () {
-        assert.ok(/77\.0MB/.test(app19.programList._html), '新版本的扫描结果正常应用');
-      });
-    });
-  });
-}).then(function () {
-  // ---------- 20. 下载文件名用干净标题（rawTitle），不能退回主机名 ----------
-  // 程序卡片的 group 以前只有 title、没有 rawTitle：disambiguateTitles 给重名卡片
-  // 加 " · 尾巴" 之后，或者 fileBase(undefined) 退回主机名 —— 文件名会变成
-  // www.douyin.com.mp4。现在 rawTitle 是干净标题，文件名用它。
-  var CUR20 = '7720000000000000020';
-  var app20 = boot({
-    currentAwemeId: CUR20,
-    awemeMap: (function () { var m = {}; m['oFILENAMEV11TOKEN00000000001'] = CUR20; return m; })(),
-    media: [
-      Object.assign(muxed('https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oFILENAMEV11TOKEN00000000001/?a=1', 10, [ago(70)]), {
-        pageTitle: '文件名应该是这个标题', origin: 'aweme',
-        groupId: 'dy:' + CUR20, awemeAtCapture: CUR20
-      })
-    ]
-  });
-  return settle().then(function () {
-    clickCard(app20, 0, 'muxed');
-    // 抖音 CDN 走页面内任务（fetchFull → 字节校验 → pageSave），由 DNR 规则补
-    // Referer + CORS 响应头；不再交给 chrome.downloads 直接下远端地址（会落成 标题.txt）。
-    var job20 = app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
-    assert.ok(job20, '点击后应该发出下载任务');
-    assert.strictEqual(job20.msg.mode, 'raw', '没有抓到分离音频轨时是 raw 任务');
-    assert.strictEqual(job20.msg.url, 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oFILENAMEV11TOKEN00000000001/?a=1');
-    assert.strictEqual(job20.msg.filename, '文件名应该是这个标题.mp4', '文件名用视频标题');
-    assert.ok(job20.msg.filename.indexOf('www.douyin.com') === -1, '文件名不能退回主机名');
-    assert.strictEqual(app20.runtimeSent.filter(function (x) { return x && x.action === 'queueEnqueue'; }).length, 0,
-      '抖音 CDN 不再走 offscreen 队列（403 拿不到字节），改走页面内带 CORS 的 fetch');
-  });
-}).then(function () {
-  // ---------- 21. 抖音单文件只有画面 → 带上页面抓到的分离音频轨，入队合并 ----------
-  // 实测：feed 的 play_addr 单文件可能只有画面（播放器实际放的是 media-video +
-  // media-audio 两条分离轨）。抓到当前视频的音频轨时任务变 merge：视频 URL +
-  // audioUrl 一起入队，由 offscreen 检查单文件有没有音轨后再决定要不要合并。
-  var CUR21 = '7721000000000000021';
-  var TOK21 = 'oPLAYADDRV12TOKEN0000000021';
-  var ATOK21 = 'oDASHAUDIOV12TOKEN000000021';
-  var VIDEO21 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + TOK21 + '/?a=6383';
-  var AUDIO21 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + ATOK21 + '/media-audio-und-mp/?a=6383';
-  var app21 = boot({
-    currentAwemeId: CUR21,
-    awemeMap: (function () { var m = {}; m[TOK21] = CUR21; return m; })(),
-    media: [
-      Object.assign(muxed(VIDEO21, 12, [ago(80)]), {
-        pageTitle: '只有画面的那条', origin: 'aweme',
-        groupId: 'dy:' + CUR21, awemeAtCapture: CUR21, awemeToken: TOK21
-      }),
-      {
-        url: AUDIO21, kind: 'audio', muxed: false, container: 'mp4',
-        groupId: 'dy:tok:' + ATOK21, awemeToken: ATOK21, awemeExact: false,
-        awemeAtCapture: CUR21, pageTitle: '只有画面的那条',
-        size: 800 * 1024, hits: [ago(40)], lastSeen: ago(40), timestamp: ago(40),
-        origin: 'network'
-      }
-    ]
-  });
-  return settle().then(function () {
-    var html21 = app21.programList._html;
-    assert.ok(/data-act="muxed"/.test(html21), '当前视频仍出一张单文件下载卡片');
-    clickCard21(app21, 0, 'muxed');
-    var j21 = app21.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
-    assert.ok(j21, '点击后应该发出下载任务');
-    assert.strictEqual(j21.msg.mode, 'merge', '有分离音频轨时走页面内合并任务');
-    assert.strictEqual(j21.msg.videoUrl, VIDEO21, '视频地址是 feed 的单文件');
-    assert.strictEqual(j21.msg.audioUrl, AUDIO21, '要带上当前视频的分离音频轨');
-    assert.strictEqual(j21.msg.base, '只有画面的那条', '文件名基名用视频标题');
-    assert.strictEqual(j21.msg.skipIfMuxed, true, '单文件自带音轨时直接保存（由 jobMerge 探测）');
-  });
-}).then(function () {
-  // ---------- 22. v1.4：同组内配出 DASH 分离轨对 → 用播放器实际在用的两条轨（Range）合并 ----------
-  // play_addr 单文件直接 GET 会被 CDN 403；播放器实际拉的是同 token 的
-  // media-video-hvc1 + media-audio-und-mp。token 映射到位后它们和 feed 条目在同一组，
-  // 配对是确定性的：用这两条做 merge（ranged: true）。
-  var CUR22 = '7722000000000000022';
-  var TOK22 = 'oPLAY22TOKEN0000000000000022';
-  var DTOK22 = 'oDASH22TOKEN0000000000000022';
-  var PLAY22 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + TOK22 + '/?a=6383';
-  var DV22 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + DTOK22 + '/media-video-hvc1/?a=6383';
-  var DA22 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + DTOK22 + '/media-audio-und-mp/?a=6383';
-  var map22 = {};
-  map22[TOK22] = CUR22;
-  map22[DTOK22] = CUR22;
-  var app22 = boot({
-    currentAwemeId: CUR22,
-    awemeMap: map22,
-    media: [
-      Object.assign(muxed(PLAY22, 18, [ago(80)]), {
-        pageTitle: 'DASH 配对测试', origin: 'aweme', groupId: 'dy:' + CUR22, awemeAtCapture: CUR22, awemeToken: TOK22
-      }),
-      Object.assign(muxed(DV22, 15, [ago(60)]), {
-        pageTitle: 'DASH 配对测试', origin: 'network', kind: 'video',
-        groupId: 'dy:' + CUR22, awemeAtCapture: CUR22, awemeToken: DTOK22, awemeExact: true
-      }),
-      {
-        url: DA22, kind: 'audio', muxed: false, container: 'mp4',
-        groupId: 'dy:' + CUR22, awemeAtCapture: CUR22, awemeToken: DTOK22, awemeExact: true,
-        pageTitle: 'DASH 配对测试', size: 900 * 1024,
-        hits: [ago(55)], lastSeen: ago(55), timestamp: ago(55), origin: 'network'
-      }
-    ]
-  });
-  return settle().then(function () {
-    var h22 = app22.programList._html;
-    assert.ok(/data-act="muxed"/.test(h22), '当前视频出一张完整视频卡片');
-    clickCard21(app22, 0, 'muxed');
-    var j22 = app22.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
-    assert.ok(j22, '应该发出下载任务');
-    assert.strictEqual(j22.msg.mode, 'merge', '同组内有 DASH 视频+音频轨对 → merge');
-    assert.strictEqual(j22.msg.videoUrl, DV22, '视频地址用 media-video-hvc1 轨（播放器实际在用）');
-    assert.strictEqual(j22.msg.audioUrl, DA22, '音频地址用 media-audio-und-mp 轨');
-    assert.strictEqual(j22.msg.ranged, true, 'DASH 轨只认 Range 请求，必须按 Range 分块拉');
-    assert.strictEqual(j22.msg.base, 'DASH 配对测试', '文件名基名用视频标题');
-    assert.strictEqual(j22.msg.videoSize, 15 * 1048576, '带上视频轨的字节数（Range 分块要按总长收）');
-  });
-}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');
@@ -772,10 +567,6 @@ settle().then(function () {
   console.log('  卡片标题取 feed 的 desc（最可信 + 最新），不用 items[0]');
   console.log('  没有映射时只信 feed 条目，不掺按时间猜的');
   console.log('  抖音 feed 的完整文件不被"有独立音频轨"否定，走单文件下载');
-  console.log('  UNKNOWN / conflict 资源不进入当前视频卡片（身份优先于时间）');
-  console.log('  旧上下文的迟到扫描结果被 contextVersion 丢弃');
-  console.log('  抖音 CDN 走页面内 fetch（DNR 补 CORS 头），有分离音频轨时走 merge');
-  console.log('  同组内配出 DASH 分离轨对时用播放器实际在用的两条轨（Range 分块 + 合并）');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

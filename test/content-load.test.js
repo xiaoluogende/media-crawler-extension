@@ -103,7 +103,6 @@ function makeDom(opts) {
       if (/^div, span, p, h1, h2$/.test(sel)) return all;
       if (sel === '[data-cur="pointer"]') return marked;
       if (sel === 'video, audio') return vids;
-      if (sel === 'video') return vids;
       if (sel === 'script[type="application/ld+json"]') return ldScripts;
       return [];
     },
@@ -142,7 +141,6 @@ function loadBundle(domOpts, pageUrl) {
   var clock = Date.now();
   var timers = [];
   var pageInfos = [];      // content.js 主动报上来的页面上下文
-  var runtimeSent = [];    // content.js 发给后台的所有消息（awemeMap / pageInfo …）
   var msgHandlers = [];    // content.js 注册的 popup 消息处理器
   var sandbox = {
     // 静音：__mcPageName() 会往控制台打表，测试自己的输出要保持干净
@@ -168,7 +166,6 @@ function loadBundle(domOpts, pageUrl) {
       runtime: {
         lastError: null,
         sendMessage: function (m) {
-          runtimeSent.push(m);
           if (m && m.action === 'pageInfo') pageInfos.push(m);
           return Promise.resolve();
         },
@@ -222,17 +219,10 @@ function loadBundle(domOpts, pageUrl) {
   // 跑一次 content.js 注册的轮询回调（地址栏比对）。
   sandbox._tick = function () { timers.forEach(function (fn) { fn(); }); };
   sandbox._pageInfos = pageInfos;
-  sandbox._runtimeSent = runtimeSent;
   // 触发一次 popup 的 scan，resolve 成 content.js 最终 sendResponse 的那个对象。
   sandbox._scan = function () {
     return new Promise(function (resolve) {
       msgHandlers.forEach(function (fn) { fn({ action: 'scan' }, null, resolve); });
-    });
-  };
-  // 往内容脚本发任意 popup 消息（如 action:'job'），resolve 成 sendResponse 的结果
-  sandbox._send = function (msg) {
-    return new Promise(function (resolve) {
-      msgHandlers.forEach(function (fn) { fn(msg, null, resolve); });
     });
   };
   return sandbox;
@@ -630,103 +620,7 @@ pref._mainPost({
 assert.strictEqual(pref.__mcPageName(), 'feed 给的文案',
   'desc 后到时名字要立刻更新，不能等下次换片');
 
-// ---------- 24. v1.1：contextVersion 与首次锚点识别 ----------
-// 旧轮询要求 lastAweme 非空才算换片：document_start 时锚点还没渲染，lastAweme 是 ''，
-// 于是第一条视频的 id 永远报不上去（归属恒为未知）。改成空串→有值也算换片。
-var cv = loadBundle({ title: '抖音' }, 'https://www.douyin.com/?recommend=1');
-assert.strictEqual(cv._pageInfos[0].awemeId, '', '首屏锚点还没渲染：awemeId 为空');
-assert.strictEqual(cv._pageInfos[0].contextVersion, 0, '初始 contextVersion 为 0');
-cv.document._setAweme('7700000000000000001');
-cv._tick();
-var cv1 = cv._pageInfos[cv._pageInfos.length - 1];
-assert.strictEqual(cv1.awemeId, '7700000000000000001', '锚点首次出现（空串→有值）就要报上去');
-assert.strictEqual(cv1.contextVersion, 1, '页面上下文变了 → contextVersion +1');
-cv.document._setAweme('7700000000000000002');
-cv._tick();
-var cv2 = cv._pageInfos[cv._pageInfos.length - 1];
-assert.strictEqual(cv2.awemeId, '7700000000000000002', '换片报新的 id');
-assert.strictEqual(cv2.contextVersion, 2, '每次真的换上下文 contextVersion 都要 +1');
-
-// ---------- 25. v1.1：下载字节校验（网页/文本/缺文件头都拒绝） ----------
-function exactU8(str) {
-  var b = Buffer.from(str, 'utf8');
-  var out = new Uint8Array(b.length);
-  for (var i = 0; i < b.length; i++) out[i] = b[i];
-  return out.buffer;
-}
-var MP4_HEAD = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]).buffer; // ....ftypisom
-assert.strictEqual(s.__mcIsNonMedia(exactU8('<!DOCTYPE html><html>403</html>'), ''), true, 'HTML → 非媒体');
-assert.strictEqual(s.__mcIsNonMedia(exactU8('{"status_code":8,"msg":"expired"}'), ''), true, 'JSON 错误体 → 非媒体');
-assert.strictEqual(s.__mcIsNonMedia(exactU8('Forbidden: link has expired'), ''), true, '纯文本 → 非媒体');
-assert.strictEqual(s.__mcIsNonMedia(MP4_HEAD, 'text/plain'), true, 'Content-Type 是 text/* 一律拒绝');
-assert.strictEqual(s.__mcIsNonMedia(MP4_HEAD, 'video/mp4'), false, 'MP4 ftyp 头 + video/mp4 → 媒体');
-assert.strictEqual(s.__mcMediaSigOk(MP4_HEAD), true, 'ftyp 魔数通过');
-assert.strictEqual(s.__mcMediaSigOk(new Uint8Array([0, 0, 0, 0x18, 0x6d, 0x6f, 0x6f, 0x66]).buffer), true, 'moof 分片头通过');
-assert.strictEqual(s.__mcMediaSigOk(exactU8('Forbidden: link has expired')), false, '文本没有媒体魔数');
-assert.strictEqual(s.__mcMediaSigOk(exactU8('<html></html>')), false, 'HTML 没有媒体魔数');
-
-// ---------- 25a. v1.4：MC_AWEME 的每个 token 都要登记映射（DASH 轨才能精确归属） ----------
-var tokEnv = loadBundle({ title: '抖音' }, 'https://www.douyin.com/?recommend=1');
-tokEnv._mainPost({
-  __MC_TYPE__: 'MC_AWEME', awemeId: '7700000000000000999',
-  token: 'oPLAYTOKEN0000000000000000999',
-  tokens: ['oPLAYTOKEN0000000000000000999', 'oASHDTOKEN0000000000000000999'],
-  desc: '多 token 测试',
-  urls: ['https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oPLAYTOKEN0000000000000000999/?a=1']
-});
-var maps = tokEnv._runtimeSent.filter(function (m) { return m && m.action === 'awemeMap'; });
-assert.strictEqual(maps.length, 2, 'MC_AWEME 里的每个 token 都要发一条 awemeMap');
-assert.ok(maps.some(function (m) { return m.token === 'oASHDTOKEN0000000000000000999'; }),
-  'DASH 轨的 token 也要登记映射（播放器实际拉的是它）');
-assert.ok(maps.every(function (m) { return m.desc === '多 token 测试' && m.awemeId === '7700000000000000999'; }),
-  '每条映射都带同一个 desc 与 awemeId');
-
-// ---------- 25b. v1.2：正在播的视频容器 id 优先于 DOM 锚点 ----------
-// 快速滑动时锚点可能先/后于画面切换：只认锚点会拿到"标题是当前这条、内容是后面
-// 几条"的视频。正在播的 <video>（未暂停）所在容器上的 data-e2e-vid 才是画面本身。
-var playWin = loadBundle({
-  title: '抖音', awemeId: AWEME_A,
-  videos: [{ src: PLAY_A, paused: false, readyState: 4 }]
-}, 'https://www.douyin.com/?recommend=1');
-var pv = playWin.document.querySelectorAll('video')[0];
-var pBox = makeEl('div', { 'data-e2e-vid': AWEME_B });
-pv.parentElement = pBox;
-
-// ---------- 26. v1.1：feed 地址准入 + 页面/跳转地址拒绝下载 ----------
-var admit = loadBundle({ title: '抖音' }, 'https://www.douyin.com/?recommend=1');
-admit.document._setAweme('7700000000000000777');
-admit._tick();   // 轮询发现锚点出现：上下文切到这条（contextVersion=1）
-admit._mainPost({
-  __MC_TYPE__: 'MC_AWEME', awemeId: '7700000000000000777',
-  token: 'oADMITTOKEN0000000000000777', desc: '准入测试',
-  urls: [
-    'https://www.douyin.com/aweme/v1/play/?video_id=v0200fg10000abc',
-    'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oADMITTOKEN0000000000000777/?a=1'
-  ]
-});
-var admitScanP = admit._scan();
-var jobRejectP = admit._send({
-  action: 'job', jobId: 'j-jump', mode: 'raw',
-  url: 'https://www.douyin.com/aweme/v1/play/?video_id=v0200fg10000abc',
-  filename: '标题.mp4'
-});
-
-return playWin._scan().then(function (pw) {
-  assert.strictEqual(pw.context.awemeId, AWEME_B,
-    '正在播的视频容器 id 优先于 DOM 锚点（防快速滑动时标题与画面对不上）');
-  return admitScanP;
-}).then(function (r) {
-  var items = r.media || [];
-  assert.strictEqual(items.length, 1, 'feed 里的跳转接口不能进下载卡片，只留 CDN 直链');
-  assert.ok(/\/video\/tos\//.test(items[0].url), '留下的是 CDN 直链');
-  assert.strictEqual(r.contextVersion, 1, 'scan 响应带当前 contextVersion');
-  assert.strictEqual(r.context.contextVersion, 1, 'context 里也带 contextVersion');
-  return jobRejectP;
-}).then(function (jr) {
-  assert.strictEqual(jr.ok, false, 'job 拿到网页/跳转地址要直接拒绝');
-  assert.ok(/网页|跳转/.test(jr.error || ''), '给出明确原因：' + jr.error);
-  return feed._scan();
-});
+return feed._scan();
 }).then(function (feedScan) {
   assert.strictEqual(feedScan.context.awemeId, AWEME_B, 'scan 的上下文里也有当前视频 id');
   return bili._scan();

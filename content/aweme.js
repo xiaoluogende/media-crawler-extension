@@ -46,30 +46,6 @@
     return TOKENISH.test(last) ? last : '';
   }
 
-  // 媒体地址准入检查（下载卡片只收真正能下到字节的地址）。
-  //
-  // 抖音返回的地址里混着两类东西：
-  //   - 真媒体：CDN 上的 /video/tos/... 或已知 CDN 主机上的媒体文件；
-  //   - 跳转接口 / 页面：www.douyin.com/aweme/v1/play/?video_id=…、/aweme/v1/web/…
-  //     这类地址拿回来是网页（HTML/JSON），交给浏览器下载就是 标题.txt。
-  // 排序（把 CDN 排前面）不等于过滤 —— 只剩跳转接口时照样会选中它，所以必须显式拒绝。
-  var JUMP_API = /\/aweme\/v\d+\/(?:play|web)\b/i;
-  var MEDIA_EXT = /\.(?:mp4|m4v|mov|m4s|webm|mp3|m4a|aac|flac|ogg|wav)(?:\?|$)/i;
-  var DOUYIN_CDN = /(?:^|\.)(?:douyinvod\.com|douyinpic\.com|byteimg\.com|amemv\.com)$/i;
-  var DOUYIN_PAGE_HOST = /(?:^|\.)douyin\.com$/i;
-
-  function isAdmittedUrl(raw) {
-    if (!raw) return false;
-    var u;
-    try { u = new URL(String(raw)); } catch (e) { return false; }
-    if (!/^https?:$/.test(u.protocol)) return false;
-    if (JUMP_API.test(u.pathname)) return false;
-    if (MEDIA_PATH.test(u.pathname)) return true;
-    // 抖音网页主机上非 /video/tos/ 的地址一律不是媒体直链（页面、接口、跳转）
-    if (DOUYIN_PAGE_HOST.test(u.hostname)) return false;
-    return DOUYIN_CDN.test(u.hostname) && MEDIA_EXT.test(u.pathname);
-  }
-
   // 按 "aweme_id" 把响应切成一段段，**每一段的边界就是下一个 aweme 的开头**。
   //
   // 边界是必须的，不是讲究：早先写的是"从 aweme_id 往后截 8000 字找 token"，
@@ -121,31 +97,6 @@
     return out;
   }
 
-  // 收集 video 对象里所有 /video/tos/ 媒体地址（play_addr / play_addr_h264 /
-  // play_addr_265 / bit_rate[].play_addr / 分离轨 audio 等）。只用来抽 token 做
-  // 身份映射 —— 播放器实际拉的 DASH 轨（media-video-hvc1 / media-audio-und-mp）
-  // 的 token 和它们同源，映射到 aweme_id 后才能精确归属到当前视频。
-  function collectTosUrls(node, out, seen, depth) {
-    if (!node || depth > 5 || out.length >= 24) return;
-    if (typeof node === 'string') {
-      if (/\/video\/tos\//i.test(node) && isAdmittedUrl(node) && !seen[node]) {
-        seen[node] = 1;
-        out.push(node);
-      }
-      return;
-    }
-    if (Object.prototype.toString.call(node) === '[object Array]') {
-      for (var i = 0; i < node.length; i++) collectTosUrls(node[i], out, seen, depth + 1);
-      return;
-    }
-    if (typeof node !== 'object') return;
-    for (var k in node) {
-      if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
-      if (k === 'cover' || k === 'origin_cover' || k === 'dynamic_cover' || k === 'animated_cover') continue;
-      collectTosUrls(node[k], out, seen, depth + 1);
-    }
-  }
-
   function detailOf(o) {
     var v = o.video || {};
     var urls = urlsOf(v.play_addr || v.playAddr);
@@ -156,10 +107,6 @@
         urls = urlsOf(br[i].play_addr || br[i].playAddr);
       }
     }
-    // 所有媒体地址（含 bit_rate 的各清晰度、分离轨）只用来抽 token
-    var allUrls = [];
-    var seenU = {};
-    collectTosUrls(v, allUrls, seenU, 0);
     var images = [];
     if (Object.prototype.toString.call(o.images) === '[object Array]') {
       for (var k = 0; k < o.images.length; k++) {
@@ -170,8 +117,6 @@
     // **直链优先**：url_list 里偶尔混着 `www.douyin.com/aweme/v1/play/?video_id=…`
     // 这种跳转接口。拿它去 fetch 会拿到一个网页（实测存下来叫 www.douyin.com.txt），
     // 而不是视频。把带 /video/tos/ 的排到前面，其余留作最后手段。
-    // 准入过滤：跳转接口 / 页面地址一律不要（排序救不了"只剩跳转接口"的情况）。
-    urls = urls.filter(isAdmittedUrl);
     urls.sort(function (a, b) {
       var ra = /\/video\/tos\//i.test(a) ? 0 : 1;
       var rb = /\/video\/tos\//i.test(b) ? 0 : 1;
@@ -179,16 +124,6 @@
     });
     var token = '';
     for (var t = 0; t < urls.length && !token; t++) token = tokenOf(urls[t]);
-    // 这个 aweme 的全部 token（play_addr 单文件 + bit_rate/DASH 轨共用/各自的 token）
-    var tokens = [];
-    var seenTok = {};
-    function addTok(u) {
-      var tk = tokenOf(u);
-      if (tk && !seenTok[tk]) { seenTok[tk] = 1; tokens.push(tk); }
-    }
-    for (var ui = 0; ui < urls.length; ui++) addTok(urls[ui]);
-    for (var ai = 0; ai < allUrls.length; ai++) addTok(allUrls[ai]);
-    if (!token && tokens.length) token = tokens[0];
     // 准确字节数。下载那边靠它判断"下完了没有"——没有它就会把第一个分片
     // 当成整个文件（实测：无论多大的视频都 1 秒"下好"，存下来是残片）。
     var pa = v.play_addr || v.playAddr || {};
@@ -199,7 +134,6 @@
       duration: v.duration || 0,
       size: size,
       urls: urls.slice(0, 4),
-      tokens: tokens,
       images: images,
       token: token
     };
@@ -249,7 +183,6 @@
     parse: parse,
     parseDetail: parseDetail,
     parseDetailObject: parseDetailObject,
-    tokenOf: tokenOf,
-    isAdmittedUrl: isAdmittedUrl
+    tokenOf: tokenOf
   };
 });

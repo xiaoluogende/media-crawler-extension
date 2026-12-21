@@ -201,65 +201,22 @@
   }
 
   // ---- raw：单文件流式写进 sink ----
-  // 抖音 CDN 的签名地址缺 Referer / 过期 / 缺凭证时回的是 403 或 200 的网页/文本：
-  // 只检查 r.ok 不够（200 + text/html 会写成 标题.mp4 但内容是 HTML）。这里按
-  // 响应头 + 首块字节 + 长度三重核对，拿到的一定是媒体才落盘。
-  function looksLikeTextBody(u8) {
-    var head = '';
-    for (var i = 0; i < u8.length && i < 64; i++) head += String.fromCharCode(u8[i]);
-    return /^\s*(?:<!doctype|<html|<head|<body|<script|<\?xml|\{)/i.test(head);
-  }
-
   function fetchToSink(url, sink, onProgress, signal) {
     return fetchWithTimeout(url, {}, 120000, signal).then(function (r) {
-      if (!r.ok) {
-        var hint = (r.status === 401 || r.status === 403) ? '（链接已过期或缺少页面凭证）' : '';
-        throw new Error('服务器返回 HTTP ' + r.status + hint);
-      }
-      var ct = '';
-      try { ct = String(r.headers.get('content-type') || '').toLowerCase(); } catch (e) {}
-      if (/^text\/|application\/(?:json|xml|javascript|xhtml)/.test(ct)) {
-        try {
-          if (r.body && r.body.cancel) {
-            var cp = r.body.cancel();
-            if (cp && cp.catch) cp.catch(function () {});
-          }
-        } catch (e) {}
-        throw new Error('服务器返回的是网页/文本（' + ct + '），不是视频 —— 链接可能已过期，请重新扫描后再试');
-      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
       var total = parseInt(r.headers.get('content-length') || '0', 10) || 0;
-      var enc = '';
-      try { enc = String(r.headers.get('content-encoding') || '').toLowerCase(); } catch (e) {}
-      if (enc && enc !== 'identity') total = 0;
-      var checked = false;
-      function checkFirst(u8) {
-        if (checked) return;
-        checked = true;
-        if (looksLikeTextBody(u8)) {
-          throw new Error('服务器返回的是网页/文本，不是视频 —— 链接可能已过期，请重新扫描后再试');
-        }
-      }
-      function finishSize(loaded) {
-        if (total > 0 && loaded < total) {
-          throw new Error('下载不完整：应有 ' + total + ' 字节，实际 ' + loaded + ' 字节 —— 链接可能已过期');
-        }
-        return loaded;
-      }
       if (!r.body || !r.body.getReader) {
         return r.arrayBuffer().then(function (ab) {
-          var u8 = new Uint8Array(ab);
-          checkFirst(u8);
-          sink.write(u8);
+          sink.write(new Uint8Array(ab));
           onProgress(ab.byteLength, ab.byteLength);
-          return finishSize(ab.byteLength);
+          return ab.byteLength;
         });
       }
       var reader = r.body.getReader();
       var loaded = 0;
       function pump() {
         return reader.read().then(function (res) {
-          if (res.done) return finishSize(loaded);
-          checkFirst(res.value);
+          if (res.done) return loaded;
           sink.write(res.value);
           loaded += res.value.length;
           onProgress(loaded, total);
@@ -273,132 +230,6 @@
   function extOf(url, fallback) {
     var m = /\.([a-z0-9]{2,5})(?:\?|$)/i.exec(String(url || ''));
     return m ? m[1].toLowerCase() : (fallback || 'mp4');
-  }
-
-  // ---- 抖音单文件 + 分离音频轨的合并 ----
-  //
-  // 实测：抖音 feed 的 play_addr 单文件可能只有画面没有声音 —— 播放器实际放的是
-  // 分离轨（media-video-hvc1 + media-audio-und-mp）。页面上抓到同一条视频的音频轨后，
-  // 两条一起下：先看单文件自己有没有音轨，有就原样保存（不重复混音），没有才用
-  // MediaMuxer 把音频轨合进去（不重新编码）。
-  function memorySink() {
-    var parts = [];
-    var total = 0;
-    return {
-      write: function (u8) { parts.push(u8); total += u8.length; },
-      close: function () { return Promise.resolve(total); },
-      size: function () { return total; },
-      toArrayBuffer: function () {
-        var out = new Uint8Array(total);
-        var off = 0;
-        for (var i = 0; i < parts.length; i++) {
-          out.set(parts[i], off);
-          off += parts[i].length;
-        }
-        return out.buffer;
-      }
-    };
-  }
-
-  function mp4CheckRef() {
-    if (typeof Mp4Check !== 'undefined') return Mp4Check;
-    if (typeof require === 'function') {
-      try { return require('../content/mp4-check.js'); } catch (e) {}
-    }
-    return null;
-  }
-
-  function muxerRef() {
-    if (typeof window !== 'undefined' && window.MediaMuxer) return window.MediaMuxer;
-    if (typeof MediaMuxer !== 'undefined') return MediaMuxer;
-    if (typeof require === 'function') {
-      try { return require('../content/muxer.js'); } catch (e) {}
-    }
-    return null;
-  }
-
-  function bufferTracks(buf) {
-    var chk = mp4CheckRef();
-    if (!chk || typeof chk.validate !== 'function') return null;
-    try {
-      var r = chk.validate(buf);
-      return (r && r.tracks) || [];
-    } catch (e) { return null; }
-  }
-
-  function trackDurationMs(tracks, kind) {
-    if (!tracks) return 0;
-    var max = 0;
-    for (var i = 0; i < tracks.length; i++) {
-      var t = tracks[i];
-      if (t && t.kind === kind && t.durationMs > max) max = t.durationMs;
-    }
-    return max;
-  }
-
-  // 音画时长差太多就不合并（合出来是错位的片子）。返回空串表示可以合。
-  function mergeDurationProblem(vDurMs, aDurMs) {
-    if (!(vDurMs > 0) || !(aDurMs > 0)) return '';
-    var diff = Math.abs(vDurMs - aDurMs);
-    if (diff <= Math.max(3000, vDurMs * 0.1)) return '';
-    return '音频轨与视频时长不一致（视频 ' + Math.round(vDurMs / 1000) + ' 秒，音频 ' +
-      Math.round(aDurMs / 1000) + ' 秒），已取消合并 —— 请重新扫描后再试';
-  }
-
-  function mergeTracks(task, sink, progress, signal, checkCancel) {
-    progress = progress || function () {};
-    checkCancel = checkCancel || function () {};
-    var vs = memorySink();
-    progress(2, '下载视频流…');
-    return fetchToSink(task.url, vs, function (loaded, total) {
-      var d = total || task.expectedSize || 0;
-      progress(d ? 2 + Math.min(56, (loaded / d) * 56) : 10, '下载视频流…', { loaded: loaded, total: total });
-    }, signal).then(function () {
-      checkCancel();
-      var vBuf = vs.toArrayBuffer();
-      var vTracks = bufferTracks(vBuf);
-      var hasAudio = !!(vTracks && vTracks.some(function (t) { return t && t.kind === 'audio'; }));
-      if (hasAudio || !task.audioUrl) {
-        // 单文件自带声音（或没有可补的音频轨）：原样保存，别再叠一条音轨
-        return { buffer: vBuf, ext: 'mp4', mime: 'video/mp4', skipped: 0, merged: false };
-      }
-      var as = memorySink();
-      progress(58, '下载音频流…');
-      return fetchToSink(task.audioUrl, as, function (loaded, total) {
-        var d = total || task.audioSize || 0;
-        progress(d ? 58 + Math.min(16, (loaded / d) * 16) : 64, '下载音频流…', { loaded: loaded, total: total });
-      }, signal).then(function () {
-        checkCancel();
-        var aBuf = as.toArrayBuffer();
-        var aTracks = bufferTracks(aBuf);
-        if (aTracks && !aTracks.some(function (t) { return t && t.kind === 'audio'; })) {
-          throw new Error('音频流里没有音频轨道 —— 链接可能已过期，请重新扫描后再试');
-        }
-        var problem = mergeDurationProblem(trackDurationMs(vTracks, 'video'), trackDurationMs(aTracks, 'audio'));
-        if (problem) throw new Error(problem);
-        var muxer = muxerRef();
-        if (!muxer || typeof muxer.merge !== 'function' || !muxer.isSupported()) {
-          throw new Error('合成模块未加载，无法合并音视频');
-        }
-        progress(78, '正在合并音视频（不重新编码）…');
-        return muxer.merge(vBuf, aBuf, function (p) {
-          progress(78 + Math.min(18, ((p || 0) / 100) * 18), '正在合并音视频…');
-        }).then(function (out) {
-          return {
-            buffer: out.buffer,
-            ext: out.ext || 'mp4',
-            mime: out.mime || 'video/mp4',
-            skipped: 0,
-            merged: true
-          };
-        });
-      });
-    }).then(function (res) {
-      var u8 = res.buffer instanceof Uint8Array ? res.buffer : new Uint8Array(res.buffer);
-      if (!u8.length) throw new Error('合并结果为空（0 字节）');
-      sink.write(u8);
-      return { size: u8.length, ext: res.ext || 'mp4', mime: res.mime || 'video/mp4', skipped: 0, merged: !!res.merged };
-    });
   }
 
   // 「用户在另存为对话框里点了取消」的识别。Chrome 给的原因可能是
@@ -621,10 +452,6 @@
       sink = s;
       if (!sink) throw new Error('当前浏览器不支持 OPFS，无法后台下载');
       checkCancel();
-      if (task.kind === 'merge') {
-        // 抖音单文件（可能只有画面）+ 分离音频轨：先检查再决定要不要合并
-        return mergeTracks(task, sink, progress, ctrl && ctrl.signal, checkCancel);
-      }
       if (task.kind === 'hls') {
         if (!window.HlsHandler) throw new Error('HLS 模块未加载');
         return window.HlsHandler.processPlaylist(task.url, {
@@ -636,9 +463,8 @@
       }
       // raw
       return fetchToSink(task.url, sink, function (loadedNow, totalNow) {
-        var denom = totalNow || task.expectedSize || 0;
-        var pct = denom ? (loadedNow / denom) * 100 : 0;
-        progress(Math.min(98, pct), '下载中…', { loaded: loadedNow, total: totalNow });
+        var pct = totalNow ? (loadedNow / totalNow) * 100 : 0;
+        progress(pct, '下载中…', { loaded: loadedNow, total: totalNow });
       }, ctrl && ctrl.signal).then(function (size) {
         return { size: size, ext: extOf(task.url, 'mp4'), mime: 'video/mp4', skipped: 0 };
       });
@@ -790,8 +616,6 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       extOf: extOf, fetchText: fetchText, fetchBuffer: fetchBuffer,
-      fetchToSink: fetchToSink, looksLikeTextBody: looksLikeTextBody,
-      mergeTracks: mergeTracks, mergeDurationProblem: mergeDurationProblem,
       createRateMeter: createRateMeter, isUserCancelError: isUserCancelError,
       normalizeSubdir: normalizeSubdir, applySubdir: applySubdir
     };

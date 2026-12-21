@@ -233,16 +233,12 @@
 
   // 把一份「含 aweme 对象的 JSON」吃进去：解析、记账、上报。返回认出的条数。
   // source: 'api' | 'ssr'
-  // sourceLength：原始响应文本的长度，只用于调试面板统计。以前这里直接读
-  // `text.length` —— 但 text 既不是参数也不在作用域里，每次都抛 ReferenceError，
-  // 于是后面的 MC_AWEME 一条都没发出去（id ↔ token 映射整条链在入口就断了）。
-  function ingestList(list, source, sourceLength) {
+  function ingestList(list, source) {
     if (!list || !list.length) return 0;
-    sourceLength = Number(sourceLength) || 0;
     if (source === 'api') dyStats.feedParsed = list.length;
 
-    if (source === 'ssr') { dyStats.ssrHits++; dyStats.ssrSize = sourceLength; }
-    else { dyStats.feedHits++; dyStats.feedSize = sourceLength; }
+    if (source === 'ssr') { dyStats.ssrHits++; dyStats.ssrSize = text.length; }
+    else { dyStats.feedHits++; dyStats.feedSize = text.length; }
 
     for (var j = 0; j < list.length; j++) {
       dyKnown[list[j].id] = list[j].desc || '';
@@ -261,7 +257,6 @@
         __MC_TYPE__: 'MC_AWEME',
         awemeId: list[i].id,
         token: list[i].token || '',
-        tokens: list[i].tokens || [],
         desc: list[i].desc || '',
         // play_addr 也一起带上：抖音清空之后没有新请求可抓，performance 又看不见
         // （媒体在 Worker 里拉），只剩这份地址能重建资源列表。
@@ -283,7 +278,7 @@
         return { id: x.id, token: x.token, desc: '' };
       });
     }
-    return ingestList(list, source, String(text || '').length);
+    return ingestList(list, source);
   }
 
   function reportAwemes(text) { return ingestAwemes(text, 'api'); }
@@ -311,7 +306,7 @@
               ? window.AwemeMap.parseDetailObject(data) : [];
             dyStats.feedHead = 'json-hook';   // 走的是页面自己的 .json()，没读原始文本
             dyStats.feedErr = '';
-            ingestList(list, 'api', 0);
+            ingestList(list, 'api');
             dyPanel();
           }).catch(function (e) {
             dyStats.feedErr = 'json-hook:' + (e && e.message);
@@ -448,13 +443,13 @@
         sendFetchError(requestId, new Error('数据传输超时（30 秒无数据）'));
       }, NO_DATA_TIMEOUT);
     }
-    function finishOk(buf, ct, status) {
+    function finishOk(buf, ct) {
       if (settled) return;
       settled = true;
       if (watchdog) clearTimeout(watchdog);
       post({
         __MC_TYPE__: 'MC_FETCH_RESULT', requestId: requestId, ok: true,
-        buffer: buf, size: buf.byteLength, contentType: ct, status: status || 0
+        buffer: buf, size: buf.byteLength, contentType: ct
       }, [buf]);
     }
 
@@ -479,7 +474,7 @@
         function pump() {
           return reader.read().then(function (r) {
             if (r.done) {
-              finishOk(sink.result(), ct, resp.status);
+              finishOk(sink.result(), ct);
               return;
             }
             sink.push(r.value);
@@ -492,7 +487,7 @@
       }
       return resp.arrayBuffer().then(function (ab) {
         post({ __MC_TYPE__: 'MC_FETCH_PROGRESS', requestId: requestId, loaded: ab.byteLength, total: ab.byteLength });
-        finishOk(ab, ct, resp.status);
+        finishOk(ab, ct);
       });
     }).catch(function (e) {
       if (settled) return;

@@ -123,10 +123,6 @@
 
   // 内容脚本报上来的当前页面上下文：当前视频的 aweme id、当前笔记、切换时刻。
   var pageContext = { noteId: '', awemeId: '', since: 0 };
-  // 当前页面上下文版本（内容脚本每次真的换页/换片 +1）。旧版本的异步结果一律丢弃。
-  var currentContextVersion = 0;
-  // 因为归属未确认而暂时没显示的抖音资源数（状态栏提示用）
-  var pendingUnknownCount = 0;
   var lastNarrow = '';   // 这次收窄用的是哪条判据（显示在状态栏，排查用）
 
   // 视频 id → 媒体地址里的 token。内容脚本从 feed 接口响应里读出来（见 background.js
@@ -151,17 +147,6 @@
   function runScan(showHints) {
     var domPromise = contentReady ? scanDom() : Promise.resolve({});
     return domPromise.then(function (resp) {
-      // 上下文版本校验：内容脚本回的版本比已知的更旧 → 这是旧上下文的迟到扫描结果，
-      // 不能拿它覆盖新状态（快速连滑时前一条的异步结果最容易晚到）。
-      if (resp && resp.contextVersion !== undefined && resp.contextVersion !== null) {
-        if (resp.contextVersion < currentContextVersion) {
-          scheduleScan();
-          var se = new Error('stale-context');
-          se.stale = true;
-          throw se;
-        }
-        currentContextVersion = resp.contextVersion;
-      }
       playingSet = (resp && resp.playing) || [];
       pageContext = (resp && resp.context) || { noteId: '', since: 0 };
       return new Promise(function (resolve) {
@@ -183,24 +168,15 @@
       var shown = grouped.total;
       if (shown === 0) {
         if (showHints) {
-          if (pendingUnknownCount > 0) {
-            showStatus('info', '正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认）…');
-            setEmpty('正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认），拿到映射后会自动显示。');
-          } else {
-            showStatus('warn', '暂未捕获到媒体。请先在页面中播放视频/音频，再点「重新扫描」');
-            setEmpty('未捕获到媒体资源。\n请先在页面中播放，播放器开始加载后再扫描。');
-          }
+          showStatus('warn', '暂未捕获到媒体。请先在页面中播放视频/音频，再点「重新扫描」');
+          setEmpty('未捕获到媒体资源。\n请先在页面中播放，播放器开始加载后再扫描。');
         }
       } else {
         var n = groups.length;
         showStatus('ok', '当前页面 ' + shown + ' 个资源' + (n ? '，' + n + ' 个节目卡片' : '') +
           (lastNarrow ? ' · 归属 ' + lastNarrow : ''));
-        if (shown === 0 && pendingUnknownCount > 0) {
-          showStatus('info', '正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认）…');
-        }
       }
-    }).catch(function (e) {
-      if (e && e.stale) return;   // 旧上下文的迟到结果：丢掉，等下一次扫描
+    }).catch(function () {
       if (showHints) showStatus('error', '扫描失败，请刷新页面后重试');
     });
   }
@@ -225,14 +201,8 @@
         // 表现就是"视频卡片出现过一次就不再刷新"；点清除之后更糟，新来的媒体
         // 一条都匹配不上那个旧 token，节目区变空、只剩「其他媒体资源」在涨。
         // 后台没见过这个字段（undefined）时保留扫描时拿到的值。
-        // 后台的上下文版本比弹窗已知的旧 → 它带的 currentAwemeId 也是旧的，
-        // 不能覆盖扫描刚拿到的更新的 awemeId（快速连滑时最容易撞上）。
-        var respVer = (resp && resp.contextVersion !== undefined && resp.contextVersion !== null)
-          ? resp.contextVersion : currentContextVersion;
-        var staleCtx = respVer < currentContextVersion;
-        if (respVer > currentContextVersion) currentContextVersion = respVer;
         var prevAweme = pageContext.awemeId;
-        if (resp && resp.currentAwemeId !== undefined && !staleCtx) pageContext.awemeId = resp.currentAwemeId;
+        if (resp && resp.currentAwemeId !== undefined) pageContext.awemeId = resp.currentAwemeId;
         // 轮询也兜一层：换片通知可能没收到（弹窗是后开的、或者后台刚醒）。
         if (prevAweme !== pageContext.awemeId) scheduleScan();
         // 「当前页面」的时间边界也要每次刷 —— 同一个道理：开着面板换视频时，
@@ -243,21 +213,16 @@
     });
   }
 
-  // 当前这个视频在媒体地址里的全部 token（一个 aweme 可能有多条不同 token 的地址）。
-  // 表里找不到就返回空 —— 空表示"不知道"，不表示"不属于"。
-  function tokensOfAweme(id) {
-    var out = [];
-    if (!id) return out;
+  // 当前这个视频在媒体地址里的 token。表里找不到就返回空 —— 空表示"不知道"，
+  // 不表示"不属于"，调用方必须区别对待（不能拿它去筛东西）。
+  function currentAwemeToken() {
+    var id = pageContext.awemeId;
+    if (!id) return '';
     var keys = Object.keys(awemeMap);
     for (var i = 0; i < keys.length; i++) {
-      if (awemeMap[keys[i]] === id) out.push(keys[i]);
+      if (awemeMap[keys[i]] === id) return keys[i];
     }
-    return out;
-  }
-
-  function currentAwemeToken() {
-    var t = tokensOfAweme(pageContext.awemeId);
-    return t[0] || '';
+    return '';
   }
 
   // 换片后自动重扫。防抖 250ms：快速连滑时别每一条都跑一遍完整扫描。
@@ -282,10 +247,7 @@
   // 拉一次最新状态并重画（内容没变就不动 DOM）。
   function refreshNow() {
     if (Object.keys(activeJobs).length > 0) return; // don't rebuild UI during jobs
-    var verAtStart = currentContextVersion;
     return fetchMedia().then(function (items) {
-      // 这次轮询期间上下文已经换了（版本涨了）→ 结果是旧的，丢掉
-      if (verAtStart !== currentContextVersion) return;
       items = items || [];
       var g = groupItems(items);
       if (signatureOf(items, g.groups) === lastSignature) {
@@ -321,62 +283,6 @@
       : url;
   }
 
-  function isDouyinCdn(url) {
-    try { return /(?:^|\.)douyinvod\.com$/i.test(new URL(String(url || '')).hostname); } catch (e) { return false; }
-  }
-
-  // 当前视频的分离音频轨。抖音播放器实际放的是 media-video + media-audio 两条轨，
-  // feed 的 play_addr 单文件实测可能只有画面 —— 下载完整视频时要把音频轨一起带上。
-  // 优先取归属精确的（token 映射 / feed 条目），其次取抓取时屏幕上就是这条视频的，
-  // 最后按最近活跃时间兜底；offscreen 合并前会核对时长，选错了不会硬合。
-  function findCurrentAudio(awemeId) {
-    var list = allItems || [];
-    var toks = tokensOfAweme(awemeId);
-    var exact = [], prov = [], rest = [];
-    for (var i = 0; i < list.length; i++) {
-      var it = list[i];
-      if (!it || it.kind !== 'audio' || it.live) continue;
-      if (!it.url || !/^https?:\/\//i.test(it.url) || /\/aweme\/v\d+\/(?:play|web)\b/i.test(it.url)) continue;
-      if (!onCurrentPage(it)) continue;
-      if (awemeId && it.awemeExact && it.awemeAtCapture === awemeId) { exact.push(it); continue; }
-      if (toks.length && it.awemeToken && toks.indexOf(it.awemeToken) !== -1) { exact.push(it); continue; }
-      if (awemeId && it.awemeAtCapture === awemeId) { prov.push(it); continue; }
-      rest.push(it);
-    }
-    function newest(arr) {
-      var best = null, bt = -1;
-      for (var k = 0; k < arr.length; k++) {
-        var t = itemLastSeen(arr[k]);
-        if (t > bt) { bt = t; best = arr[k]; }
-      }
-      return best;
-    }
-    return newest(exact) || newest(prov) || newest(rest);
-  }
-
-  // 当前视频（同一组 = 同一个 aweme）的 DASH 分离轨对：播放器实际在放的
-  // media-video-hvc1 + media-audio-und-mp（同 token）。feed 的 play_addr 单文件
-  // 直接 GET 会被 CDN 403，而这两条是播放器正在用、CDN 一定会给的地址（Range 拉取）。
-  // 因为同组里的条目都归属当前 aweme，配对是确定性的，不靠时间猜。
-  function findGroupPair(g) {
-    var items = (g && g.items) || [];
-    var vids = items.filter(function (it) {
-      return it && it.kind === 'video' && it.awemeToken && /\/media-video/i.test(String(it.url || ''));
-    });
-    var auds = items.filter(function (it) {
-      return it && it.kind === 'audio' && it.awemeToken;
-    });
-    var best = null, bestScore = -1;
-    vids.forEach(function (v) {
-      auds.forEach(function (a) {
-        if (a.awemeToken !== v.awemeToken) return;
-        var score = (v.size || 0) + (a.size || 0);
-        if (score > bestScore) { bestScore = score; best = { video: v, audio: a }; }
-      });
-    });
-    return best;
-  }
-
   function groupItems(items) {
     // 浅拷一份再动 —— 下面要按"当前页面"修正 muxed，那是**这次渲染的解读**，
     // 不该写回 allItems（后台存的那份是原始观测）。
@@ -390,41 +296,27 @@
     //
     // 认不出当前视频（没映射、别的站点、接口变了）时 tok 为空，一条都不筛 ——
     // 认不出只是"这次没收敛"，藏错却是把用户正看着的东西弄没了。
-    // 归属冲突的条目不参与任何卡片（同一 token 映射到两个视频，宁可不显示）
-    items = items.filter(function (it) { return it.ownership !== 'conflict'; });
-
-    // 身份优先于时间（v1.1）：当前视频的卡片只收**身份确认过**的资源 ——
-    //   - feed 条目（desc / 地址 / id 出自同一个对象）
-    //   - token 映射命中的条目（token 与 aweme_id 出自同一个 feed 对象）
-    //   - 后台标了 exact 且 aweme id 就是当前这条的条目
-    // 其余（unknown）不进入当前视频卡片：宁可等 100~300ms 映射到达，也不显示错的视频。
     var narrow = '未定';
-    var curId = pageContext.awemeId;
-    if (curId) {
-      var toks = tokensOfAweme(curId);
-      var kept = [];
-      var pending = 0;
-      items.forEach(function (it) {
-        var exact = false;
-        if (it.origin === 'aweme' && it.awemeAtCapture === curId) exact = true;
-        else if (it.awemeExact === true && it.awemeAtCapture === curId) exact = true;
-        else if (toks.length) {
-          var u = String(it.url || '');
-          if (it.awemeToken && toks.indexOf(it.awemeToken) !== -1) exact = true;
-          else {
-            for (var ti = 0; ti < toks.length; ti++) {
-              if (u.indexOf(toks[ti]) !== -1) { exact = true; break; }
-            }
-          }
-        }
-        if (exact) kept.push(it);
-        else pending++;
+    var tok = currentAwemeToken();
+    if (tok) {
+      // 精确：token 和 aweme_id 出自同一个 feed 对象
+      items = items.filter(function (it) { return String(it.url || '').indexOf(tok) !== -1; });
+      narrow = 'token';
+    } else if (pageContext.awemeId) {
+      // 映射表里没有当前这条。实测抖音首屏那批视频不是接口来的（RENDER_DATA 水合完
+      // 就被清空），它们压根没有 id↔token 映射 —— 反查必然落空。
+      // 退一步用**时间归属**：在它上屏期间被请求的媒体就是它的。
+      // 但一条都对不上时**不许筛** —— 认不准就整批放行，宁可多显示，
+      // 也不要把面板清空（锚点可能比媒体请求晚到）。
+      var mine = items.filter(function (it) {
+        return it.awemeAtCapture && it.awemeAtCapture === pageContext.awemeId;
       });
-      items = kept;
-      pendingUnknownCount = kept.length ? 0 : pending;
-      narrow = toks.length ? 'token' : (kept.length ? 'aweme' : '等待归属');
-    } else {
-      pendingUnknownCount = 0;
+      // 没有映射时，**只信 feed 给的条目**：它的 desc / 地址 / id 出自同一个对象，
+      // 而网络抓到的只能按时间猜（抖音预加载会把下一条算到当前头上）。
+      // 有权威条目就只留它，别把猜出来的一起掺进来。
+      var auth = mine.filter(function (it) { return it.origin === 'aweme'; });
+      if (auth.length) { items = auth; narrow = 'aweme'; }
+      else if (mine.length) { items = mine; narrow = '时间'; }
     }
     lastNarrow = narrow;
 
@@ -527,10 +419,7 @@
       // 而抖音合并要页面内 fetch，CORS 死结必然失败，最后退成"浏览器直接下载"，
       // 跨域时 download 属性被忽略，文件名变成主机名（实测存成 douyin.com）。
       if (g.video && g.video.muxed && g.video.origin === 'aweme') g.audio = null;
-      // rawTitle 是**干净标题**（不带 disambiguateTitles 加的 · 尾巴）：下载文件名用它。
-      // 以前这里只设了 title、没设 rawTitle，下载时 fileBase(undefined) 会退回主机名。
-      g.rawTitle = bestTitleOf(g) || getHost(currentTabUrl) || '媒体节目';
-      g.title = g.rawTitle;
+      g.title = bestTitleOf(g) || getHost(currentTabUrl) || '媒体节目';
       return g;
     });
     // 图集卡片：按捕获顺序（≈ 页面加载顺序）保留笔记里的图片次序，并去掉
@@ -989,9 +878,7 @@
       mediaList.appendChild(emptyHint);
       emptyHint.textContent = allItems.length === 0
         ? '未捕获到媒体资源。请先在页面中播放，再点「重新扫描」。'
-        : (pendingUnknownCount > 0
-          ? '正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认），拿到映射后会自动显示。'
-          : '本页媒体均为 HLS/DASH 分片，已在上方「视频节目」中合并为完整视频卡片。');
+        : '本页媒体均为 HLS/DASH 分片，已在上方「视频节目」中合并为完整视频卡片。';
       return;
     }
     if (filtered.length === 0) {
@@ -1149,44 +1036,12 @@
       }
       return;
     }
-    // 抖音混流短视频：整条流入队（offscreen 里扩展上下文 fetch + 校验 + 必要时合并音频轨）
+    // 抖音混流短视频：直接存整条流，不做任何合并
     if (act === 'muxed') {
-      var muxName = fileBase(g.rawTitle || g.title) + '.mp4';
-      // 抖音 CDN 的 feed play_addr 单文件实测可能只有画面（音频走分离轨 media-audio-und-mp）。
-      // 页面上抓到同一条视频的音频轨时一起入队：offscreen 先检查单文件有没有音轨 ——
-      // 有就原样保存，没有才合并，保证下下来的是「有声音的完整视频」。
-      // 优先：播放器正在用的 DASH 分离轨对（同 token 的视频轨 + 音频轨，Range 拉取后合并）
-      var pair = isDouyinCdn(g.video.url) ? findGroupPair(g) : null;
-      if (pair) {
-        startJob('muxed-' + Date.now(), {
-          mode: 'merge',
-          videoUrl: pair.video.url,
-          audioUrl: pair.audio.url,
-          videoSize: pair.video.size || 0,
-          audioSize: pair.audio.size || 0,
-          base: fileBase(g.rawTitle || g.title),
-          ranged: true
-        }, card);
-        return;
-      }
-      var sideAudio = isDouyinCdn(g.video.url) ? findCurrentAudio(pageContext.awemeId) : null;
-      if (sideAudio) {
-        // 没有视频轨对：用 feed 单文件 + 分离音频轨，页面内合并（单文件自带音轨则原样保存）
-        startJob('muxed-' + Date.now(), {
-          mode: 'merge',
-          videoUrl: g.video.url,
-          audioUrl: sideAudio.url,
-          videoSize: g.video.size || 0,
-          audioSize: sideAudio.size || 0,
-          base: fileBase(g.rawTitle || g.title),
-          skipIfMuxed: true
-        }, card);
-        return;
-      }
       startJob('muxed-' + Date.now(), {
         mode: 'raw',
         url: g.video.url,
-        filename: muxName,
+        filename: fileBase(g.rawTitle) + '.mp4',
         expectedSize: g.video.size || 0
       }, card);
       return;
@@ -1312,9 +1167,6 @@
   // 通用站点（HLS / 单个媒体文件）的下载走后台队列：任务在 offscreen 文档里跑，
   // 用户关掉页面也不影响。B站 / 抖音 仍走原来的页面内路径（不动）。
   var queueTasks = [];
-  // 抖音 CDN（douyinvod.com）走页面内任务（content.js 的 fetchFull → pageSave）：
-  // 由 DNR 规则给 douyinvod 响应补上 CORS 头（ACAO/ACAC），页面上下文 fetch 带
-  // Referer + cookie 就能读到字节；拿不到字节校验就绝不保存（不会再有 标题.txt）。
   var SPECIAL_HOST = /(?:^|\.)(?:douyinvod\.com|douyinpic\.com|byteimg\.com|bilivideo\.com|hdslb\.com|bilibili\.com|douyin\.com)$/i;
 
   function queueHost(u) {
@@ -1323,7 +1175,7 @@
 
   function shouldQueue(payload) {
     if (!payload || !payload.url) return false;
-    if (payload.mode !== 'hls' && payload.mode !== 'raw' && payload.mode !== 'merge') return false;
+    if (payload.mode !== 'hls' && payload.mode !== 'raw') return false;
     var h = queueHost(payload.url);
     if (!h) return false;
     if (SPECIAL_HOST.test(h)) return false;   // B站 / 抖音：保持原路径
@@ -1336,8 +1188,6 @@
       title: payload.base || payload.filename || '下载任务',
       kind: payload.mode,
       url: payload.url,
-      audioUrl: payload.audioUrl || '',
-      audioSize: payload.audioSize || 0,
       base: payload.base || '',
       filename: payload.filename || '',
       expectedSize: payload.expectedSize || 0,
