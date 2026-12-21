@@ -1360,7 +1360,7 @@
           return reader.read().then(function (r) {
             if (r.done) {
               var ab = sink.result();
-              return { buffer: ab, size: ab.byteLength, contentType: ct };
+              return { buffer: ab, size: ab.byteLength, contentType: ct, status: resp.status };
             }
             sink.push(r.value);
             arm();
@@ -1372,7 +1372,7 @@
       }
       return resp.arrayBuffer().then(function (ab) {
         if (onProgress) onProgress({ loaded: ab.byteLength, total: ab.byteLength, stage: 'downloading' });
-        return { buffer: ab, size: ab.byteLength, contentType: ct };
+        return { buffer: ab, size: ab.byteLength, contentType: ct, status: resp.status };
       });
     }).finally(function () { if (watchdog) clearTimeout(watchdog); });
   }
@@ -1467,6 +1467,51 @@
           return r;
         });
     });
+  }
+
+  // 按 Range 分块抓取（抖音的 DASH 轨只认 Range 请求，裸 GET 会 403）。
+  // 每次要 2MB；服务器按自己的块大小回也行，下一轮从已收到的字节接着要。
+  // 已知总长时以总长为准，未知总长时收到比请求短的响应就认为到底了。
+  function fetchRanged(url, expectedSize, onProgress) {
+    var CHUNK = 2 * 1024 * 1024;
+    var parts = [], got = 0;
+    function result() {
+      var out = new Uint8Array(got), off = 0;
+      for (var i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
+      return out.buffer;
+    }
+    function report() {
+      if (onProgress) onProgress({ loaded: got, total: expectedSize || 0, stage: 'downloading' });
+    }
+    function step() {
+      if (expectedSize && got >= expectedSize) {
+        return Promise.resolve({ buffer: result(), size: got, complete: true, status: 206 });
+      }
+      var start = got;
+      var end = expectedSize ? Math.min(expectedSize - 1, start + CHUNK - 1) : start + CHUNK - 1;
+      var ask = end - start + 1;
+      return fetchBytes(url, function (p) {
+        if (onProgress) onProgress({
+          loaded: got + Math.min(p.loaded || 0, ask), total: expectedSize || 0, stage: 'downloading'
+        });
+      }, { range: 'bytes=' + start + '-' + end }).then(function (r) {
+        if (!r.size) throw new Error('分片下载 0 字节（链接可能已过期）');
+        var u8 = new Uint8Array(r.buffer);
+        // 服务器忽略 Range、回了整个文件（200）：直接收下，别再循环
+        if (r.status === 200) {
+          parts = [u8]; got = r.size; report();
+          return { buffer: result(), size: got, complete: !expectedSize || got >= expectedSize, status: 200 };
+        }
+        parts.push(u8); got += r.size; report();
+        if (expectedSize) {
+          if (got >= expectedSize) return { buffer: result(), size: got, complete: true, status: 206 };
+          return step();
+        }
+        if (r.size < ask) return { buffer: result(), size: got, complete: true, status: 206 };
+        return step();
+      });
+    }
+    return step();
   }
 
   // Human-readable note when a stream came back short of its advertised size.
@@ -1654,14 +1699,22 @@
           awemeRecs[d.awemeId] = { desc: d.desc || '', urls: d.urls, size: d.size || 0 };
         }
       }
-      chrome.runtime.sendMessage({
-        action: 'awemeMap',
-        awemeId: d.awemeId,
-        token: d.token,
-        // desc 一起给后台：标题要绑在身份上（awemeId → desc），不能靠请求到达时的
-        // 页面全局标题 —— 请求和换片不同步，A 的媒体晚到时会拿到 B 的标题。
-        desc: d.desc || ''
-      }).catch(function () {});
+      // 这个 aweme 的全部 token（play_addr 单文件 + bit_rate/DASH 轨）：全部登记映射，
+      // 播放器实际拉的 media-video-hvc1 / media-audio-und-mp 才能精确归属到它。
+      var toks = [];
+      if (d.tokens && d.tokens.length) toks = d.tokens.slice();
+      if (d.token && toks.indexOf(d.token) === -1) toks.unshift(d.token);
+      if (!toks.length) toks = [''];
+      toks.forEach(function (tk) {
+        chrome.runtime.sendMessage({
+          action: 'awemeMap',
+          awemeId: d.awemeId,
+          token: tk,
+          // desc 一起给后台：标题要绑在身份上（awemeId → desc），不能靠请求到达时的
+          // 页面全局标题 —— 请求和换片不同步，A 的媒体晚到时会拿到 B 的标题。
+          desc: d.desc || ''
+        }).catch(function () {});
+      });
       return;
     }
 
@@ -1710,7 +1763,7 @@
       if (pf && pf.type === 'fetch') {
         if (pf.timer) clearTimeout(pf.timer);
         delete pending[d.requestId];
-        if (d.ok) pf.resolve({ buffer: d.buffer, size: d.size, contentType: d.contentType });
+        if (d.ok) pf.resolve({ buffer: d.buffer, size: d.size, contentType: d.contentType, status: d.status || 0 });
         else pf.reject(new Error(d.error || '抓取失败'));
       }
       return;
@@ -1976,8 +2029,12 @@
         '，音频 ' + fmtBytes(aLoaded) + (aTotal ? '/' + fmtBytes(aTotal) : ''));
     }
 
-    var vPromise = fetchFull(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); });
-    var aPromise = fetchFull(job.audioUrl, job.audioSize, function (p) { tick('audio', p.loaded, p.total); });
+    var vPromise = job.ranged
+      ? fetchRanged(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); })
+      : fetchFull(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); });
+    var aPromise = job.ranged
+      ? fetchRanged(job.audioUrl, job.audioSize, function (p) { tick('audio', p.loaded, p.total); })
+      : fetchFull(job.audioUrl, job.audioSize, function (p) { tick('audio', p.loaded, p.total); });
 
     return Promise.all([vPromise, aPromise]).then(function (results) {
       if (!window.MediaMuxer || !window.MediaMuxer.isSupported()) {
@@ -2102,8 +2159,12 @@
         '，音频 ' + fmtBytes(aLoaded) + (aTotal ? '/' + fmtBytes(aTotal) : ''));
     }
 
-    var vPromise = fetchFull(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); });
-    var aPromise = fetchFull(job.audioUrl, job.audioSize, function (p) { tick('audio', p.loaded, p.total); });
+    var vPromise = job.ranged
+      ? fetchRanged(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); })
+      : fetchFull(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); });
+    var aPromise = job.ranged
+      ? fetchRanged(job.audioUrl, job.audioSize, function (p) { tick('audio', p.loaded, p.total); })
+      : fetchFull(job.audioUrl, job.audioSize, function (p) { tick('audio', p.loaded, p.total); });
 
     return Promise.all([vPromise, aPromise]).then(function (results) {
       if (!window.MediaMuxer || !window.MediaMuxer.isSupported()) {

@@ -24,6 +24,7 @@ var ROOT = path.join(__dirname, '..');
 var CDN = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/';
 var TOK1 = 'oINGESTTOKEN0000000000001';
 var TOK2 = 'oINGESTTOKEN0000000000002';
+var DASHTOK1 = 'oDASHTRACKTOKEN00000000001';
 var AWEME1 = '7700000000000001001';
 var AWEME2 = '7700000000000001002';
 
@@ -39,7 +40,10 @@ var FEED = {
             CDN + TOK1 + '/?a=6383'
           ],
           data_size: 1234567
-        }
+        },
+        bit_rate: [{
+          play_addr: { url_list: [CDN + DASHTOK1 + '/media-video-hvc1/?a=6383'] }
+        }]
       }
     },
     {
@@ -130,6 +134,10 @@ resp.json().then(function () {
   assert.strictEqual(a1.urls.length, 1, '跳转接口要被准入过滤，只留 CDN 直链');
   assert.ok(a1.urls[0].indexOf('/video/tos/') !== -1, '留下的是 CDN 直链');
   assert.strictEqual(a1.size, 1234567, 'play_addr.data_size 一起带出去');
+  assert.ok(a1.tokens && a1.tokens.indexOf(TOK1) !== -1, 'play_addr 的 token 在 tokens 里');
+  assert.ok(a1.tokens.indexOf(DASHTOK1) !== -1,
+    'bit_rate 里 DASH 轨的 token 也要抽出来（播放器实际拉的是 media-video-hvc1，靠它精确归属）');
+  assert.strictEqual(a1.urls.length, 1, 'urls 仍然只报 play_addr（DASH 轨由页面请求自然捕获）');
 }).then(function () {
   // SSR 路径：#RENDER_DATA 里 URL 编码的 JSON，加载时读一次就该上报
   var ssr = encodeURIComponent(JSON.stringify({

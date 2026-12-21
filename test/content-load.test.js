@@ -142,6 +142,7 @@ function loadBundle(domOpts, pageUrl) {
   var clock = Date.now();
   var timers = [];
   var pageInfos = [];      // content.js 主动报上来的页面上下文
+  var runtimeSent = [];    // content.js 发给后台的所有消息（awemeMap / pageInfo …）
   var msgHandlers = [];    // content.js 注册的 popup 消息处理器
   var sandbox = {
     // 静音：__mcPageName() 会往控制台打表，测试自己的输出要保持干净
@@ -167,6 +168,7 @@ function loadBundle(domOpts, pageUrl) {
       runtime: {
         lastError: null,
         sendMessage: function (m) {
+          runtimeSent.push(m);
           if (m && m.action === 'pageInfo') pageInfos.push(m);
           return Promise.resolve();
         },
@@ -220,6 +222,7 @@ function loadBundle(domOpts, pageUrl) {
   // 跑一次 content.js 注册的轮询回调（地址栏比对）。
   sandbox._tick = function () { timers.forEach(function (fn) { fn(); }); };
   sandbox._pageInfos = pageInfos;
+  sandbox._runtimeSent = runtimeSent;
   // 触发一次 popup 的 scan，resolve 成 content.js 最终 sendResponse 的那个对象。
   sandbox._scan = function () {
     return new Promise(function (resolve) {
@@ -661,6 +664,22 @@ assert.strictEqual(s.__mcMediaSigOk(MP4_HEAD), true, 'ftyp 魔数通过');
 assert.strictEqual(s.__mcMediaSigOk(new Uint8Array([0, 0, 0, 0x18, 0x6d, 0x6f, 0x6f, 0x66]).buffer), true, 'moof 分片头通过');
 assert.strictEqual(s.__mcMediaSigOk(exactU8('Forbidden: link has expired')), false, '文本没有媒体魔数');
 assert.strictEqual(s.__mcMediaSigOk(exactU8('<html></html>')), false, 'HTML 没有媒体魔数');
+
+// ---------- 25a. v1.4：MC_AWEME 的每个 token 都要登记映射（DASH 轨才能精确归属） ----------
+var tokEnv = loadBundle({ title: '抖音' }, 'https://www.douyin.com/?recommend=1');
+tokEnv._mainPost({
+  __MC_TYPE__: 'MC_AWEME', awemeId: '7700000000000000999',
+  token: 'oPLAYTOKEN0000000000000000999',
+  tokens: ['oPLAYTOKEN0000000000000000999', 'oASHDTOKEN0000000000000000999'],
+  desc: '多 token 测试',
+  urls: ['https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oPLAYTOKEN0000000000000000999/?a=1']
+});
+var maps = tokEnv._runtimeSent.filter(function (m) { return m && m.action === 'awemeMap'; });
+assert.strictEqual(maps.length, 2, 'MC_AWEME 里的每个 token 都要发一条 awemeMap');
+assert.ok(maps.some(function (m) { return m.token === 'oASHDTOKEN0000000000000000999'; }),
+  'DASH 轨的 token 也要登记映射（播放器实际拉的是它）');
+assert.ok(maps.every(function (m) { return m.desc === '多 token 测试' && m.awemeId === '7700000000000000999'; }),
+  '每条映射都带同一个 desc 与 awemeId');
 
 // ---------- 25b. v1.2：正在播的视频容器 id 优先于 DOM 锚点 ----------
 // 快速滑动时锚点可能先/后于画面切换：只认锚点会拿到"标题是当前这条、内容是后面

@@ -202,6 +202,21 @@ function settle() {
   for (var i = 0; i < 6; i++) p = p.then(function () { return new Promise(function (r) { setImmediate(r); }); });
   return p;
 }
+// 模拟点击节目卡片上的按钮（data-act）
+function clickCard(app, gidx, act) {
+  var fakeCard = makeEl('div');
+  fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? String(gidx) : null; };
+  var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? act : null; } };
+  var target = {
+    closest: function (sel) {
+      if (sel === 'button[data-act]') return btn;
+      if (sel === '.program-card') return fakeCard;
+      return null;
+    }
+  };
+  app.programList._listeners.click({ target: target, stopPropagation: function () {} });
+}
+var clickCard21 = clickCard;
 function cards(html) { return (html.match(/data-act="muxed"/g) || []).length; }
 
 // ---------- 1. 长视频之后切到短视频，留下的必须是短视频 ----------
@@ -639,19 +654,6 @@ settle().then(function () {
   // 程序卡片的 group 以前只有 title、没有 rawTitle：disambiguateTitles 给重名卡片
   // 加 " · 尾巴" 之后，或者 fileBase(undefined) 退回主机名 —— 文件名会变成
   // www.douyin.com.mp4。现在 rawTitle 是干净标题，文件名用它。
-  function clickCard(app, gidx, act) {
-    var fakeCard = makeEl('div');
-    fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? String(gidx) : null; };
-    var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? act : null; } };
-    var target = {
-      closest: function (sel) {
-        if (sel === 'button[data-act]') return btn;
-        if (sel === '.program-card') return fakeCard;
-        return null;
-      }
-    };
-    app.programList._listeners.click({ target: target, stopPropagation: function () {} });
-  }
   var CUR20 = '7720000000000000020';
   var app20 = boot({
     currentAwemeId: CUR20,
@@ -681,19 +683,6 @@ settle().then(function () {
   // 实测：feed 的 play_addr 单文件可能只有画面（播放器实际放的是 media-video +
   // media-audio 两条分离轨）。抓到当前视频的音频轨时任务变 merge：视频 URL +
   // audioUrl 一起入队，由 offscreen 检查单文件有没有音轨后再决定要不要合并。
-  function clickCard21(app, gidx, act) {
-    var fakeCard = makeEl('div');
-    fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? String(gidx) : null; };
-    var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? act : null; } };
-    var target = {
-      closest: function (sel) {
-        if (sel === 'button[data-act]') return btn;
-        if (sel === '.program-card') return fakeCard;
-        return null;
-      }
-    };
-    app.programList._listeners.click({ target: target, stopPropagation: function () {} });
-  }
   var CUR21 = '7721000000000000021';
   var TOK21 = 'oPLAYADDRV12TOKEN0000000021';
   var ATOK21 = 'oDASHAUDIOV12TOKEN000000021';
@@ -729,6 +718,52 @@ settle().then(function () {
     assert.strictEqual(j21.msg.skipIfMuxed, true, '单文件自带音轨时直接保存（由 jobMerge 探测）');
   });
 }).then(function () {
+  // ---------- 22. v1.4：同组内配出 DASH 分离轨对 → 用播放器实际在用的两条轨（Range）合并 ----------
+  // play_addr 单文件直接 GET 会被 CDN 403；播放器实际拉的是同 token 的
+  // media-video-hvc1 + media-audio-und-mp。token 映射到位后它们和 feed 条目在同一组，
+  // 配对是确定性的：用这两条做 merge（ranged: true）。
+  var CUR22 = '7722000000000000022';
+  var TOK22 = 'oPLAY22TOKEN0000000000000022';
+  var DTOK22 = 'oDASH22TOKEN0000000000000022';
+  var PLAY22 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + TOK22 + '/?a=6383';
+  var DV22 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + DTOK22 + '/media-video-hvc1/?a=6383';
+  var DA22 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + DTOK22 + '/media-audio-und-mp/?a=6383';
+  var map22 = {};
+  map22[TOK22] = CUR22;
+  map22[DTOK22] = CUR22;
+  var app22 = boot({
+    currentAwemeId: CUR22,
+    awemeMap: map22,
+    media: [
+      Object.assign(muxed(PLAY22, 18, [ago(80)]), {
+        pageTitle: 'DASH 配对测试', origin: 'aweme', groupId: 'dy:' + CUR22, awemeAtCapture: CUR22, awemeToken: TOK22
+      }),
+      Object.assign(muxed(DV22, 15, [ago(60)]), {
+        pageTitle: 'DASH 配对测试', origin: 'network', kind: 'video',
+        groupId: 'dy:' + CUR22, awemeAtCapture: CUR22, awemeToken: DTOK22, awemeExact: true
+      }),
+      {
+        url: DA22, kind: 'audio', muxed: false, container: 'mp4',
+        groupId: 'dy:' + CUR22, awemeAtCapture: CUR22, awemeToken: DTOK22, awemeExact: true,
+        pageTitle: 'DASH 配对测试', size: 900 * 1024,
+        hits: [ago(55)], lastSeen: ago(55), timestamp: ago(55), origin: 'network'
+      }
+    ]
+  });
+  return settle().then(function () {
+    var h22 = app22.programList._html;
+    assert.ok(/data-act="muxed"/.test(h22), '当前视频出一张完整视频卡片');
+    clickCard21(app22, 0, 'muxed');
+    var j22 = app22.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
+    assert.ok(j22, '应该发出下载任务');
+    assert.strictEqual(j22.msg.mode, 'merge', '同组内有 DASH 视频+音频轨对 → merge');
+    assert.strictEqual(j22.msg.videoUrl, DV22, '视频地址用 media-video-hvc1 轨（播放器实际在用）');
+    assert.strictEqual(j22.msg.audioUrl, DA22, '音频地址用 media-audio-und-mp 轨');
+    assert.strictEqual(j22.msg.ranged, true, 'DASH 轨只认 Range 请求，必须按 Range 分块拉');
+    assert.strictEqual(j22.msg.base, 'DASH 配对测试', '文件名基名用视频标题');
+    assert.strictEqual(j22.msg.videoSize, 15 * 1048576, '带上视频轨的字节数（Range 分块要按总长收）');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');
@@ -740,6 +775,7 @@ settle().then(function () {
   console.log('  UNKNOWN / conflict 资源不进入当前视频卡片（身份优先于时间）');
   console.log('  旧上下文的迟到扫描结果被 contextVersion 丢弃');
   console.log('  抖音 CDN 走页面内 fetch（DNR 补 CORS 头），有分离音频轨时走 merge');
+  console.log('  同组内配出 DASH 分离轨对时用播放器实际在用的两条轨（Range 分块 + 合并）');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

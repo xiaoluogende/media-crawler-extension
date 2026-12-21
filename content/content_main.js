@@ -261,6 +261,7 @@
         __MC_TYPE__: 'MC_AWEME',
         awemeId: list[i].id,
         token: list[i].token || '',
+        tokens: list[i].tokens || [],
         desc: list[i].desc || '',
         // play_addr 也一起带上：抖音清空之后没有新请求可抓，performance 又看不见
         // （媒体在 Worker 里拉），只剩这份地址能重建资源列表。
@@ -447,13 +448,13 @@
         sendFetchError(requestId, new Error('数据传输超时（30 秒无数据）'));
       }, NO_DATA_TIMEOUT);
     }
-    function finishOk(buf, ct) {
+    function finishOk(buf, ct, status) {
       if (settled) return;
       settled = true;
       if (watchdog) clearTimeout(watchdog);
       post({
         __MC_TYPE__: 'MC_FETCH_RESULT', requestId: requestId, ok: true,
-        buffer: buf, size: buf.byteLength, contentType: ct
+        buffer: buf, size: buf.byteLength, contentType: ct, status: status || 0
       }, [buf]);
     }
 
@@ -478,7 +479,7 @@
         function pump() {
           return reader.read().then(function (r) {
             if (r.done) {
-              finishOk(sink.result(), ct);
+              finishOk(sink.result(), ct, resp.status);
               return;
             }
             sink.push(r.value);
@@ -491,7 +492,7 @@
       }
       return resp.arrayBuffer().then(function (ab) {
         post({ __MC_TYPE__: 'MC_FETCH_PROGRESS', requestId: requestId, loaded: ab.byteLength, total: ab.byteLength });
-        finishOk(ab, ct);
+        finishOk(ab, ct, resp.status);
       });
     }).catch(function (e) {
       if (settled) return;

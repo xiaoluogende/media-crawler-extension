@@ -354,6 +354,29 @@
     return newest(exact) || newest(prov) || newest(rest);
   }
 
+  // 当前视频（同一组 = 同一个 aweme）的 DASH 分离轨对：播放器实际在放的
+  // media-video-hvc1 + media-audio-und-mp（同 token）。feed 的 play_addr 单文件
+  // 直接 GET 会被 CDN 403，而这两条是播放器正在用、CDN 一定会给的地址（Range 拉取）。
+  // 因为同组里的条目都归属当前 aweme，配对是确定性的，不靠时间猜。
+  function findGroupPair(g) {
+    var items = (g && g.items) || [];
+    var vids = items.filter(function (it) {
+      return it && it.kind === 'video' && it.awemeToken && /\/media-video/i.test(String(it.url || ''));
+    });
+    var auds = items.filter(function (it) {
+      return it && it.kind === 'audio' && it.awemeToken;
+    });
+    var best = null, bestScore = -1;
+    vids.forEach(function (v) {
+      auds.forEach(function (a) {
+        if (a.awemeToken !== v.awemeToken) return;
+        var score = (v.size || 0) + (a.size || 0);
+        if (score > bestScore) { bestScore = score; best = { video: v, audio: a }; }
+      });
+    });
+    return best;
+  }
+
   function groupItems(items) {
     // 浅拷一份再动 —— 下面要按"当前页面"修正 muxed，那是**这次渲染的解读**，
     // 不该写回 allItems（后台存的那份是原始观测）。
@@ -1132,10 +1155,23 @@
       // 抖音 CDN 的 feed play_addr 单文件实测可能只有画面（音频走分离轨 media-audio-und-mp）。
       // 页面上抓到同一条视频的音频轨时一起入队：offscreen 先检查单文件有没有音轨 ——
       // 有就原样保存，没有才合并，保证下下来的是「有声音的完整视频」。
+      // 优先：播放器正在用的 DASH 分离轨对（同 token 的视频轨 + 音频轨，Range 拉取后合并）
+      var pair = isDouyinCdn(g.video.url) ? findGroupPair(g) : null;
+      if (pair) {
+        startJob('muxed-' + Date.now(), {
+          mode: 'merge',
+          videoUrl: pair.video.url,
+          audioUrl: pair.audio.url,
+          videoSize: pair.video.size || 0,
+          audioSize: pair.audio.size || 0,
+          base: fileBase(g.rawTitle || g.title),
+          ranged: true
+        }, card);
+        return;
+      }
       var sideAudio = isDouyinCdn(g.video.url) ? findCurrentAudio(pageContext.awemeId) : null;
       if (sideAudio) {
-        // 页面内合并：视频 + 音频两条都在页面上下文 fetch（DNR 补 CORS 头），
-        // 单文件自带音轨就直接存它，没有才用 MediaMuxer 合成。
+        // 没有视频轨对：用 feed 单文件 + 分离音频轨，页面内合并（单文件自带音轨则原样保存）
         startJob('muxed-' + Date.now(), {
           mode: 'merge',
           videoUrl: g.video.url,

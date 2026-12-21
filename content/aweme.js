@@ -121,6 +121,31 @@
     return out;
   }
 
+  // 收集 video 对象里所有 /video/tos/ 媒体地址（play_addr / play_addr_h264 /
+  // play_addr_265 / bit_rate[].play_addr / 分离轨 audio 等）。只用来抽 token 做
+  // 身份映射 —— 播放器实际拉的 DASH 轨（media-video-hvc1 / media-audio-und-mp）
+  // 的 token 和它们同源，映射到 aweme_id 后才能精确归属到当前视频。
+  function collectTosUrls(node, out, seen, depth) {
+    if (!node || depth > 5 || out.length >= 24) return;
+    if (typeof node === 'string') {
+      if (/\/video\/tos\//i.test(node) && isAdmittedUrl(node) && !seen[node]) {
+        seen[node] = 1;
+        out.push(node);
+      }
+      return;
+    }
+    if (Object.prototype.toString.call(node) === '[object Array]') {
+      for (var i = 0; i < node.length; i++) collectTosUrls(node[i], out, seen, depth + 1);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    for (var k in node) {
+      if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+      if (k === 'cover' || k === 'origin_cover' || k === 'dynamic_cover' || k === 'animated_cover') continue;
+      collectTosUrls(node[k], out, seen, depth + 1);
+    }
+  }
+
   function detailOf(o) {
     var v = o.video || {};
     var urls = urlsOf(v.play_addr || v.playAddr);
@@ -131,6 +156,10 @@
         urls = urlsOf(br[i].play_addr || br[i].playAddr);
       }
     }
+    // 所有媒体地址（含 bit_rate 的各清晰度、分离轨）只用来抽 token
+    var allUrls = [];
+    var seenU = {};
+    collectTosUrls(v, allUrls, seenU, 0);
     var images = [];
     if (Object.prototype.toString.call(o.images) === '[object Array]') {
       for (var k = 0; k < o.images.length; k++) {
@@ -150,6 +179,16 @@
     });
     var token = '';
     for (var t = 0; t < urls.length && !token; t++) token = tokenOf(urls[t]);
+    // 这个 aweme 的全部 token（play_addr 单文件 + bit_rate/DASH 轨共用/各自的 token）
+    var tokens = [];
+    var seenTok = {};
+    function addTok(u) {
+      var tk = tokenOf(u);
+      if (tk && !seenTok[tk]) { seenTok[tk] = 1; tokens.push(tk); }
+    }
+    for (var ui = 0; ui < urls.length; ui++) addTok(urls[ui]);
+    for (var ai = 0; ai < allUrls.length; ai++) addTok(allUrls[ai]);
+    if (!token && tokens.length) token = tokens[0];
     // 准确字节数。下载那边靠它判断"下完了没有"——没有它就会把第一个分片
     // 当成整个文件（实测：无论多大的视频都 1 秒"下好"，存下来是残片）。
     var pa = v.play_addr || v.playAddr || {};
@@ -160,6 +199,7 @@
       duration: v.duration || 0,
       size: size,
       urls: urls.slice(0, 4),
+      tokens: tokens,
       images: images,
       token: token
     };
