@@ -1297,7 +1297,9 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     return;
   }
   if (msg.action === 'queueSave') {
-    // 保存方式跟随设置页：askSaveLocation=true 时每次弹另存为窗口让用户选位置
+    // 保存方式跟随设置页：askSaveLocation=true 时每次弹另存为窗口让用户选位置。
+    // 等到下载真正完成（或用户在另存为窗口点取消）才回应 —— 完成才 ok，
+    // 取消要回 cancelled，让 offscreen 把任务转成「待另存」（OPFS 成品留着）。
     chrome.storage.local.get('options', function (data) {
       var o = (data && data.options) || {};
       chrome.downloads.download({
@@ -1306,8 +1308,42 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
         conflictAction: 'uniquify',
         saveAs: !!o.askSaveLocation
       }, function (downloadId) {
-        if (chrome.runtime.lastError) sendResponse({ ok: false, error: chrome.runtime.lastError.message });
-        else sendResponse({ ok: true, downloadId: downloadId });
+        if (chrome.runtime.lastError || downloadId === undefined || downloadId < 0) {
+          sendResponse({
+            ok: false,
+            error: (chrome.runtime.lastError && chrome.runtime.lastError.message) || 'downloads.download 失败'
+          });
+          return;
+        }
+        var started = Date.now();
+        function poll() {
+          chrome.downloads.search({ id: downloadId }, function (list) {
+            var d = list && list[0];
+            if (!d) {
+              if (Date.now() - started < 30000) { setTimeout(poll, 300); return; }
+              sendResponse({ ok: false, error: '下载记录消失' });
+              return;
+            }
+            if (d.state === 'complete') {
+              var sz = d.fileSize || d.totalBytes || 0;
+              if (!sz) { sendResponse({ ok: false, error: '保存的文件是 0 字节' }); return; }
+              sendResponse({ ok: true, via: 'bg-downloads', downloadId: downloadId, fileSize: sz });
+              return;
+            }
+            if (d.state === 'interrupted') {
+              var err = String(d.error || '');
+              var cancelled = /USER_CANCEL/i.test(err) || /cancel/i.test(err);
+              sendResponse({ ok: false, cancelled: cancelled, error: err || '下载中断' });
+              return;
+            }
+            if (Date.now() - started > 10 * 60 * 1000) {
+              sendResponse({ ok: false, error: '保存超时（等待另存为窗口）' });
+              return;
+            }
+            setTimeout(poll, 300);
+          });
+        }
+        setTimeout(poll, 300);
       });
     });
     return true;

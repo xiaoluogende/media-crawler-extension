@@ -295,109 +295,49 @@
   // 保存一条 blob URL，返回 { ok, via, cancelled, error }。
   // via 用于诊断（哪种方式生效了）；cancelled=true 表示用户在保存位置对话框里
   // 点了取消 —— 这不是失败：不能当失败去走 <a download> 兜底（会再弹一次对话框）。
+  // 保存一个 blob URL，返回 { ok, via, cancelled, error }。
+  //
+  // 保存统一交给后台的 chrome.downloads（SW 有完整的 downloads API）：
+  //   - 离屏文档没有可见窗口，之前在 offscreen 里点 <a download> 触发的下载
+  //     在「另存为」窗口里会卡住（实测 131MB 的 HLS 成品弹窗后无法响应）；
+  //   - 后台调 chrome.downloads.download 会走正常的浏览器下载 / 另存为窗口，
+  //     并且能等到真正落盘（或用户取消）再回结果。
+  // blob URL 是同源的（chrome-extension://<id>），后台可以直接用。
   function saveBlobUrl(blobUrl, filename, saveOpts) {
     saveOpts = saveOpts || {};
     var targetName = applySubdir(filename, saveOpts.subdir);
-    // 告诉后台：接下来的 onCreated 是扩展自己的保存（chrome.downloads 或 anchor 兜底），
-    // 别把它误配给页面内任务（B站/抖音）的保存监视
+    // 告诉后台：接下来的 onCreated 是扩展自己的保存，别误配给页面任务
     function notify(action) {
       try { chrome.runtime.sendMessage({ action: action, filename: targetName }).catch(function () {}); } catch (e) {}
     }
-    function done(r) { notify('internalSaveEnd'); return r; }
     notify('internalSaveBegin');
-    var chain;
-    // 1) offscreen 文档里直接调 chrome.downloads（blob URL 是这里创建的，同上下文最稳）
-    if (chrome.downloads && chrome.downloads.download) {
-      chain = downloadViaApi(blobUrl, targetName, !!saveOpts.askSaveLocation).then(function (r) {
-        if (r.cancelled) return { ok: false, cancelled: true, error: r.error };
-        if (!r.ok) return saveViaAnchor(blobUrl, filename);
-        // downloads.download 只代表"下载已创建" —— 实测会出现文件 0 字节。
-        // 等它跑完查一次字节数：0 字节就换 <a download> 再来一次。
-        return verifyDownload(r.downloadId).then(function (v) {
-          if (v.cancelled) return { ok: false, cancelled: true, error: v.error || 'USER_CANCELED' };
-          return v.ok ? r : saveViaAnchor(blobUrl, filename);
-        });
-      });
-    } else {
-      chain = saveViaAnchor(blobUrl, filename).then(function (a) { return a.ok ? a : saveViaBg(blobUrl, targetName); });
-    }
-    return chain.then(done, function (e) { notify('internalSaveEnd'); throw e; });
-  }
-
-  function downloadViaApi(blobUrl, filename, askSaveLocation) {
-    return new Promise(function (resolve) {
-      try {
-        chrome.downloads.download({
-          url: blobUrl, filename: filename || '', conflictAction: 'uniquify',
-          saveAs: !!askSaveLocation
-        }, function (downloadId) {
-          var err = chrome.runtime.lastError;
-          if (err || downloadId === undefined || downloadId < 0) {
-            var msg = (err && err.message) || 'downloads.download 失败';
-            resolve({ ok: false, cancelled: isUserCancelError(msg), error: msg });
-          } else {
-            resolve({ ok: true, via: 'downloads', downloadId: downloadId });
-          }
-        });
-      } catch (e) { resolve({ ok: false, error: String(e && e.message || e) }); }
+    return saveViaBg(blobUrl, targetName).then(function (r) {
+      notify('internalSaveEnd');
+      return r;
+    }, function (e) {
+      notify('internalSaveEnd');
+      throw e;
     });
   }
 
-  // 等下载落盘，看它到底有没有拿到字节。返回 { ok, cancelled, error }
-  function verifyDownload(id) {
-    return new Promise(function (resolve) {
-      var tries = 0;
-      function check() {
-        tries++;
-        try {
-          chrome.downloads.search({ id: id }, function (list) {
-            var d = list && list[0];
-            if (!d) {
-              if (tries < 6) { setTimeout(check, 300); return; }
-              return resolve({ ok: false });
-            }
-            if (d.state === 'complete') {
-              return resolve({ ok: (d.totalBytes || 0) > 0 || (d.fileSize || 0) > 0 });
-            }
-            if (d.state === 'interrupted') {
-              var cancelled = isUserCancelError(d.error) || /USER_CANCEL/i.test(String(d.error || ''));
-              return resolve({ ok: false, cancelled: cancelled, error: d.error || '' });
-            }
-            if (tries >= 8) return resolve({ ok: true });   // 还在下（大文件）—— 认为没问题
-            setTimeout(check, 300);
-          });
-        } catch (e) { resolve({ ok: true }); }
-      }
-      setTimeout(check, 400);
-    });
-  }
-
-  // 2) 在 offscreen 文档里用 <a download> 点一下（和内容脚本那条路一样）
-  function saveViaAnchor(blobUrl, filename) {
-    return new Promise(function (resolve) {
-      try {
-        var a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = filename || 'media';
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(function () { try { document.body.removeChild(a); } catch (e) {} }, 60000);
-        resolve({ ok: true, via: 'anchor' });
-      } catch (e) { resolve({ ok: false, error: String(e && e.message || e) }); }
-    });
-  }
-
-  // 3) 兜底：交给后台 chrome.downloads
+  // 交给后台 chrome.downloads 保存：等下载完成（ok）/ 用户取消另存为（cancelled）
   function saveViaBg(blobUrl, filename) {
     return new Promise(function (resolve) {
-      chrome.runtime.sendMessage({ action: 'queueSave', url: blobUrl, filename: filename }, function (resp) {
-        if (chrome.runtime.lastError || !resp || !resp.ok) {
-          resolve({ ok: false, error: (resp && resp.error) || '保存失败' });
-        } else {
-          resolve({ ok: true, via: 'bg-downloads' });
-        }
-      });
+      try {
+        chrome.runtime.sendMessage({ action: 'queueSave', url: blobUrl, filename: filename }, function (resp) {
+          var err = chrome.runtime.lastError;
+          if (err) { resolve({ ok: false, error: err.message }); return; }
+          if (!resp || !resp.ok) {
+            resolve({
+              ok: false,
+              cancelled: !!(resp && resp.cancelled),
+              error: (resp && resp.error) || '保存失败'
+            });
+            return;
+          }
+          resolve({ ok: true, via: resp.via || 'bg-downloads', downloadId: resp.downloadId });
+        });
+      } catch (e) { resolve({ ok: false, error: String(e && e.message || e) }); }
     });
   }
 
