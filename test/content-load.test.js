@@ -103,6 +103,7 @@ function makeDom(opts) {
       if (/^div, span, p, h1, h2$/.test(sel)) return all;
       if (sel === '[data-cur="pointer"]') return marked;
       if (sel === 'video, audio') return vids;
+      if (sel === 'video') return vids;
       if (sel === 'script[type="application/ld+json"]') return ldScripts;
       return [];
     },
@@ -661,6 +662,22 @@ assert.strictEqual(s.__mcMediaSigOk(new Uint8Array([0, 0, 0, 0x18, 0x6d, 0x6f, 0
 assert.strictEqual(s.__mcMediaSigOk(exactU8('Forbidden: link has expired')), false, '文本没有媒体魔数');
 assert.strictEqual(s.__mcMediaSigOk(exactU8('<html></html>')), false, 'HTML 没有媒体魔数');
 
+// ---------- 25b. v1.2：正在播的视频容器 id 优先于 DOM 锚点 ----------
+// 快速滑动时锚点可能先/后于画面切换：只认锚点会拿到"标题是当前这条、内容是后面
+// 几条"的视频。正在播的 <video>（未暂停）所在容器上的 data-e2e-vid 才是画面本身。
+var playWin = loadBundle({
+  title: '抖音', awemeId: AWEME_A,
+  videos: [{ src: PLAY_A, paused: false, readyState: 4 }]
+}, 'https://www.douyin.com/?recommend=1');
+var pv = playWin.document.querySelectorAll('video')[0];
+var pBox = makeEl('div', { 'data-e2e-vid': AWEME_B });
+pv.parentElement = pBox;
+var jobDlP = playWin._send({
+  action: 'job', jobId: 'j-cdn', mode: 'raw',
+  url: 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oTOKEN000000000000000000001/?a=1',
+  filename: 'x.mp4'
+});
+
 // ---------- 26. v1.1：feed 地址准入 + 页面/跳转地址拒绝下载 ----------
 var admit = loadBundle({ title: '抖音' }, 'https://www.douyin.com/?recommend=1');
 admit.document._setAweme('7700000000000000777');
@@ -680,7 +697,15 @@ var jobRejectP = admit._send({
   filename: '标题.mp4'
 });
 
-return admitScanP.then(function (r) {
+return playWin._scan().then(function (pw) {
+  assert.strictEqual(pw.context.awemeId, AWEME_B,
+    '正在播的视频容器 id 优先于 DOM 锚点（防快速滑动时标题与画面对不上）');
+  return jobDlP;
+}).then(function (jd) {
+  assert.strictEqual(jd.ok, false, 'jobRaw 不再把抖音 CDN 直链交给 chrome.downloads（会落成 .txt）');
+  assert.ok(/队列/.test(jd.error || ''), '要提示走后台下载队列：' + jd.error);
+  return admitScanP;
+}).then(function (r) {
   var items = r.media || [];
   assert.strictEqual(items.length, 1, 'feed 里的跳转接口不能进下载卡片，只留 CDN 直链');
   assert.ok(/\/video\/tos\//.test(items[0].url), '留下的是 CDN 直链');

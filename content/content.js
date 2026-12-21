@@ -972,7 +972,38 @@
   // 这是实测出来的，页面上唯一一处确定性的"当前视频"标记。我曾经用 <video> 的
   // currentSrc 当身份令牌，**那是错的**：抖音走 `video.srcObject = MediaSource`，
   // 页面上 4 个 <video> 的 currentSrc 全是空字符串，令牌恒为空，一次都没触发过。
+  // 正在播的那个 <video> 所在的视频容器上的 aweme id。
+  //
+  // 为什么还要这一路：推荐流快速滑动时，[data-e2e="feed-active-video"] 这个锚点
+  // 可能先/后于画面切换（预加载的邻居已经挂进 DOM），只认锚点会出现「标题是当前
+  // 这条、内容却是后面几条」—— 标题（desc）和地址（play_addr）来自同一个 aweme，
+  // 但那个 aweme 不是屏幕上正在放的。正在播的 <video>（未暂停、已加载）所在容器
+  // 上的 id 才是画面本身。锚点仍在找不到时兜底。
+  function playingAwemeId() {
+    try {
+      var vids = document.querySelectorAll('video');
+      for (var i = 0; i < vids.length; i++) {
+        var v = vids[i];
+        if (!v || v.paused || !(v.readyState > 0)) continue;
+        var node = v;
+        var hops = 0;
+        while (node && hops++ < 12) {
+          if (node.getAttribute) {
+            var id = node.getAttribute('data-e2e-vid');
+            if (id && /^\d{15,25}$/.test(id)) return id;
+          }
+          node = node.parentElement;
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
+
   function activeAwemeId() {
+    // 1) 正在播的视频所在容器（最贴近"用户看到的画面"）
+    var playing = playingAwemeId();
+    if (playing) return playing;
+    // 2) DOM 锚点（兜底：<video> 还没就绪 / 结构变了）
     try {
       var el = document.querySelector('[data-e2e="feed-active-video"]');
       return (el && el.getAttribute('data-e2e-vid')) || '';
@@ -1841,6 +1872,15 @@
     // 这是死结：要 cookie 就必须带凭证，带凭证就被 CORS 拦。chrome.downloads 是
     // 浏览器层的下载，不受 CORS 约束、cookie 照带，是唯一能通的路。
     if (CDN_HOST.test(hostOf(job.url))) {
+      // 抖音 CDN 直链缺 Referer 回 403 文本页，chrome.downloads 会把它存成 标题.txt。
+      // 这类地址统一由弹窗入队、offscreen 扩展上下文 fetch（DNR 注入 Referer）下载；
+      // 走到这里说明是别的入口漏过来的 —— 明确报错，绝不再交给浏览器下载。
+      if (/(?:^|\.)douyinvod\.com$/i.test(hostOf(job.url))) {
+        return Promise.resolve({
+          ok: false,
+          error: '抖音 CDN 直链需要走后台下载队列（offscreen 带 Referer 拉取）—— 请重新在弹窗里点下载'
+        });
+      }
       return bgDownload(job.url, job.filename).then(function () {
         return { ok: true, mode: 'download' };
       });

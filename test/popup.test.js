@@ -128,6 +128,7 @@ function boot(opts) {
   opts = opts || {};
   var doc = makeDocument();
   var tabSent = [];
+  var runtimeSent = [];
   var intervals = [];
 
   var sandbox = {
@@ -143,6 +144,7 @@ function boot(opts) {
       runtime: {
         lastError: null,
         sendMessage: function (msg, cb) {
+          runtimeSent.push(msg);
           if (msg.action === 'getMedia') {
             var resp = { media: opts.media || [], awemeMap: opts.awemeMap || {} };
             // 现读，测试中途改 opts.currentAwemeId 就能模拟"用户刷到了下一条"
@@ -151,7 +153,7 @@ function boot(opts) {
             cb(resp);
             return;
           }
-          if (cb) cb({ success: true });
+          if (cb) cb({ success: true, ok: true });
         },
         onMessage: { addListener: function () {} },
         openOptionsPage: function () {}
@@ -188,7 +190,7 @@ function boot(opts) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox, { filename: rel });
   });
   return {
-    sandbox: sandbox, doc: doc, opts: opts, tabSent: tabSent,
+    sandbox: sandbox, doc: doc, opts: opts, tabSent: tabSent, runtimeSent: runtimeSent,
     programList: doc.getElementById('program-list'),
     // 手动催一次 popup 的轮询（startPolling 注册的那个回调）
     poll: function () { intervals.forEach(function (fn) { fn(); }); }
@@ -663,10 +665,66 @@ settle().then(function () {
   });
   return settle().then(function () {
     clickCard(app20, 0, 'muxed');
-    var job20 = app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
-    assert.ok(job20, '应该发出下载任务');
-    assert.strictEqual(job20.msg.filename, '文件名应该是这个标题.mp4', '文件名用视频标题');
-    assert.ok(job20.msg.filename.indexOf('www.douyin.com') === -1, '文件名不能退回主机名');
+    // 抖音 CDN 任务走后台队列（offscreen 扩展上下文 fetch + DNR Referer），
+    // 不再交给 chrome.downloads 直接下远端地址（那条路会落成 标题.txt）。
+    var q20 = app20.runtimeSent.filter(function (x) { return x && x.action === 'queueEnqueue'; }).pop();
+    assert.ok(q20, '点击后应该把抖音 CDN 任务加入队列');
+    assert.strictEqual(q20.task.kind, 'raw', '没有抓到分离音频轨时是 raw 任务');
+    assert.strictEqual(q20.task.filename, '文件名应该是这个标题.mp4', '文件名用视频标题');
+    assert.ok(q20.task.filename.indexOf('www.douyin.com') === -1, '文件名不能退回主机名');
+    assert.strictEqual(app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).length, 0,
+      '抖音 CDN 不能再走页面内 jobRaw（chrome.downloads 会落成 .txt）');
+  });
+}).then(function () {
+  // ---------- 21. 抖音单文件只有画面 → 带上页面抓到的分离音频轨，入队合并 ----------
+  // 实测：feed 的 play_addr 单文件可能只有画面（播放器实际放的是 media-video +
+  // media-audio 两条分离轨）。抓到当前视频的音频轨时任务变 merge：视频 URL +
+  // audioUrl 一起入队，由 offscreen 检查单文件有没有音轨后再决定要不要合并。
+  function clickCard21(app, gidx, act) {
+    var fakeCard = makeEl('div');
+    fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? String(gidx) : null; };
+    var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? act : null; } };
+    var target = {
+      closest: function (sel) {
+        if (sel === 'button[data-act]') return btn;
+        if (sel === '.program-card') return fakeCard;
+        return null;
+      }
+    };
+    app.programList._listeners.click({ target: target, stopPropagation: function () {} });
+  }
+  var CUR21 = '7721000000000000021';
+  var TOK21 = 'oPLAYADDRV12TOKEN0000000021';
+  var ATOK21 = 'oDASHAUDIOV12TOKEN000000021';
+  var VIDEO21 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + TOK21 + '/?a=6383';
+  var AUDIO21 = 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + ATOK21 + '/media-audio-und-mp/?a=6383';
+  var app21 = boot({
+    currentAwemeId: CUR21,
+    awemeMap: (function () { var m = {}; m[TOK21] = CUR21; return m; })(),
+    media: [
+      Object.assign(muxed(VIDEO21, 12, [ago(80)]), {
+        pageTitle: '只有画面的那条', origin: 'aweme',
+        groupId: 'dy:' + CUR21, awemeAtCapture: CUR21, awemeToken: TOK21
+      }),
+      {
+        url: AUDIO21, kind: 'audio', muxed: false, container: 'mp4',
+        groupId: 'dy:tok:' + ATOK21, awemeToken: ATOK21, awemeExact: false,
+        awemeAtCapture: CUR21, pageTitle: '只有画面的那条',
+        size: 800 * 1024, hits: [ago(40)], lastSeen: ago(40), timestamp: ago(40),
+        origin: 'network'
+      }
+    ]
+  });
+  return settle().then(function () {
+    var html21 = app21.programList._html;
+    assert.ok(/data-act="muxed"/.test(html21), '当前视频仍出一张单文件下载卡片');
+    clickCard21(app21, 0, 'muxed');
+    var q21 = app21.runtimeSent.filter(function (x) { return x && x.action === 'queueEnqueue'; }).pop();
+    assert.ok(q21, '点击后应该把任务加入队列');
+    assert.strictEqual(q21.task.kind, 'merge', '有分离音频轨时任务类型是 merge');
+    assert.strictEqual(q21.task.url, VIDEO21, '主地址是 feed 的单文件');
+    assert.strictEqual(q21.task.audioUrl, AUDIO21, '要带上当前视频的分离音频轨');
+    assert.strictEqual(q21.task.filename, '只有画面的那条.mp4', '文件名仍用视频标题');
   });
 }).then(function () {
   console.log('所有断言通过 ✔');
@@ -679,6 +737,7 @@ settle().then(function () {
   console.log('  抖音 feed 的完整文件不被"有独立音频轨"否定，走单文件下载');
   console.log('  UNKNOWN / conflict 资源不进入当前视频卡片（身份优先于时间）');
   console.log('  旧上下文的迟到扫描结果被 contextVersion 丢弃');
+  console.log('  抖音 CDN 下载走队列（offscreen fetch），有分离音频轨时入队 merge');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

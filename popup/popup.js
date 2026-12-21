@@ -321,6 +321,39 @@
       : url;
   }
 
+  function isDouyinCdn(url) {
+    try { return /(?:^|\.)douyinvod\.com$/i.test(new URL(String(url || '')).hostname); } catch (e) { return false; }
+  }
+
+  // 当前视频的分离音频轨。抖音播放器实际放的是 media-video + media-audio 两条轨，
+  // feed 的 play_addr 单文件实测可能只有画面 —— 下载完整视频时要把音频轨一起带上。
+  // 优先取归属精确的（token 映射 / feed 条目），其次取抓取时屏幕上就是这条视频的，
+  // 最后按最近活跃时间兜底；offscreen 合并前会核对时长，选错了不会硬合。
+  function findCurrentAudio(awemeId) {
+    var list = allItems || [];
+    var toks = tokensOfAweme(awemeId);
+    var exact = [], prov = [], rest = [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i];
+      if (!it || it.kind !== 'audio' || it.live) continue;
+      if (!it.url || !/^https?:\/\//i.test(it.url) || /\/aweme\/v\d+\/(?:play|web)\b/i.test(it.url)) continue;
+      if (!onCurrentPage(it)) continue;
+      if (awemeId && it.awemeExact && it.awemeAtCapture === awemeId) { exact.push(it); continue; }
+      if (toks.length && it.awemeToken && toks.indexOf(it.awemeToken) !== -1) { exact.push(it); continue; }
+      if (awemeId && it.awemeAtCapture === awemeId) { prov.push(it); continue; }
+      rest.push(it);
+    }
+    function newest(arr) {
+      var best = null, bt = -1;
+      for (var k = 0; k < arr.length; k++) {
+        var t = itemLastSeen(arr[k]);
+        if (t > bt) { bt = t; best = arr[k]; }
+      }
+      return best;
+    }
+    return newest(exact) || newest(prov) || newest(rest);
+  }
+
   function groupItems(items) {
     // 浅拷一份再动 —— 下面要按"当前页面"修正 muxed，那是**这次渲染的解读**，
     // 不该写回 allItems（后台存的那份是原始观测）。
@@ -1093,12 +1126,28 @@
       }
       return;
     }
-    // 抖音混流短视频：直接存整条流，不做任何合并
+    // 抖音混流短视频：整条流入队（offscreen 里扩展上下文 fetch + 校验 + 必要时合并音频轨）
     if (act === 'muxed') {
+      var muxName = fileBase(g.rawTitle || g.title) + '.mp4';
+      // 抖音 CDN 的 feed play_addr 单文件实测可能只有画面（音频走分离轨 media-audio-und-mp）。
+      // 页面上抓到同一条视频的音频轨时一起入队：offscreen 先检查单文件有没有音轨 ——
+      // 有就原样保存，没有才合并，保证下下来的是「有声音的完整视频」。
+      var sideAudio = isDouyinCdn(g.video.url) ? findCurrentAudio(pageContext.awemeId) : null;
+      if (sideAudio) {
+        startJob('muxed-' + Date.now(), {
+          mode: 'merge',
+          url: g.video.url,
+          audioUrl: sideAudio.url,
+          audioSize: sideAudio.size || 0,
+          filename: muxName,
+          expectedSize: g.video.size || 0
+        }, card);
+        return;
+      }
       startJob('muxed-' + Date.now(), {
         mode: 'raw',
         url: g.video.url,
-        filename: fileBase(g.rawTitle || g.title) + '.mp4',
+        filename: muxName,
         expectedSize: g.video.size || 0
       }, card);
       return;
@@ -1224,7 +1273,10 @@
   // 通用站点（HLS / 单个媒体文件）的下载走后台队列：任务在 offscreen 文档里跑，
   // 用户关掉页面也不影响。B站 / 抖音 仍走原来的页面内路径（不动）。
   var queueTasks = [];
-  var SPECIAL_HOST = /(?:^|\.)(?:douyinvod\.com|douyinpic\.com|byteimg\.com|bilivideo\.com|hdslb\.com|bilibili\.com|douyin\.com)$/i;
+  // 抖音 CDN（douyinvod.com）**必须走队列**：chrome.downloads 直接下远端地址时，
+  // DNR 的 Referer 规则不生效（实测落成「标题.txt」）；只有 offscreen 里扩展上下文
+  // fetch 才吃 DNR 规则、带得上凭证，再把字节存成 blob 交给浏览器。
+  var SPECIAL_HOST = /(?:^|\.)(?:douyinpic\.com|byteimg\.com|bilivideo\.com|hdslb\.com|bilibili\.com|douyin\.com)$/i;
 
   function queueHost(u) {
     try { return new URL(u).host; } catch (e) { return ''; }
@@ -1232,7 +1284,7 @@
 
   function shouldQueue(payload) {
     if (!payload || !payload.url) return false;
-    if (payload.mode !== 'hls' && payload.mode !== 'raw') return false;
+    if (payload.mode !== 'hls' && payload.mode !== 'raw' && payload.mode !== 'merge') return false;
     var h = queueHost(payload.url);
     if (!h) return false;
     if (SPECIAL_HOST.test(h)) return false;   // B站 / 抖音：保持原路径
@@ -1245,6 +1297,8 @@
       title: payload.base || payload.filename || '下载任务',
       kind: payload.mode,
       url: payload.url,
+      audioUrl: payload.audioUrl || '',
+      audioSize: payload.audioSize || 0,
       base: payload.base || '',
       filename: payload.filename || '',
       expectedSize: payload.expectedSize || 0,
