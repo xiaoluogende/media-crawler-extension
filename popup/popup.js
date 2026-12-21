@@ -987,6 +987,24 @@
     if (!g) return;
     var act = btn.getAttribute('data-act');
 
+    // 抖音：卡片上的「下载完整视频 / 完整视频 / 仅视频 / 仅音频」全部走详情接口
+    // （按这张卡片自己的 awemeId 现取权威地址）。旧路径要么把 feed 的 play_addr
+    // 直接交给下载（403 → 标题.txt），要么把两条不同视频的轨配在一起（当前视频的
+    // 音频 + 下一条的视频）。详情接口返回的标题和地址出自同一个 aweme，不可能混。
+    var gidDy = String(g.id || '');
+    var cardIdDy = /^dy:(\d{15,25})$/.test(gidDy) ? gidDy.replace('dy:', '') : '';
+    var dyId = cardIdDy || pageContext.awemeId;
+    if (isDouyinPageUrl(currentTabUrl) && dyId &&
+        (act === 'muxed' || act === 'merge' || act === 'video' || act === 'audio')) {
+      startJob('dy-' + Date.now(), {
+        mode: 'dyDetail',
+        awemeId: dyId,
+        base: fileBase(g.rawTitle || g.title),
+        title: g.rawTitle || g.title
+      }, card);
+      return;
+    }
+
     // 「另存」：上次保存位置被取消，内容还在（队列任务的 OPFS / 页面任务的内存），
     // 重新走一次保存，不用重新下载
     if (act === 'resave') {
@@ -1175,8 +1193,10 @@
       directDownload(item.url, filename);
       return;
     }
-    // 抖音 feed 条目（play_addr）同样走详情接口：用**这个条目自己的** aweme id
-    if (item.origin === 'aweme' && (item.awemeAtCapture || pageContext.awemeId)) {
+    // 抖音的条目（feed 的 play_addr、播放器的 DASH 轨）都走详情接口：
+    // 用**这个条目自己的** aweme id，现取完整视频（标题与地址同源）。
+    if (isDouyinPageUrl(currentTabUrl) && (item.origin === 'aweme' || isDouyinCdn(item.url)) &&
+        (item.awemeAtCapture || pageContext.awemeId)) {
       var rawId = /^\d{15,25}$/.test(String(item.awemeAtCapture || ''))
         ? String(item.awemeAtCapture) : pageContext.awemeId;
       startJob('raw-' + Date.now(), {
@@ -1204,6 +1224,10 @@
 
   function isDouyinCdn(url) {
     try { return /(?:^|\.)douyinvod\.com$/i.test(new URL(String(url || '')).hostname); } catch (e) { return false; }
+  }
+
+  function isDouyinPageUrl(u) {
+    try { return /(?:^|\.)douyin\.com$/i.test(new URL(String(u || '')).hostname); } catch (e) { return false; }
   }
 
   function shouldQueue(payload) {

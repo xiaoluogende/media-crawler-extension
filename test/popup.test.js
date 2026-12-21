@@ -600,6 +600,50 @@ settle().then(function () {
     assert.ok(!job13.msg.url, '不再把 feed 里的 play_addr 直接交给下载（会 403）');
   });
 }).then(function () {
+  // ---------- 14. 抖音卡片是「完整视频（合并）」形态时也必须走详情接口 ----------
+  // 旧合并路径会把两条不同视频的轨配在一起（当前视频的音频 + 下一条的视频）；
+  // 现在只要是抖音页面上的下载动作，一律按卡片自己的 awemeId 现取详情。
+  var CUR14 = '7721000000000000014';
+  var TOK14 = 'oMERGECARDDETAIL000000014';
+  var DV14 = 'https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + TOK14 + '/media-video-hvc1/?a=1';
+  var DA14 = 'https://v1-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/' + TOK14 + '/media-audio-und-mp/?a=1';
+  var app14 = boot({
+    currentAwemeId: CUR14,
+    context: { noteId: '', awemeId: CUR14, since: 0 },
+    media: [
+      Object.assign(muxed(DV14, 15, [ago(70)]), {
+        kind: 'video', muxed: true, pageTitle: '合并卡片测试',
+        groupId: 'dy:' + CUR14, awemeAtCapture: CUR14, awemeToken: TOK14, origin: 'network'
+      }),
+      {
+        url: DA14, kind: 'audio', muxed: false, container: 'mp4',
+        groupId: 'dy:' + CUR14, awemeAtCapture: CUR14, awemeToken: TOK14,
+        pageTitle: '合并卡片测试', size: 900 * 1024,
+        hits: [ago(60)], lastSeen: ago(60), timestamp: ago(60), origin: 'network'
+      }
+    ]
+  });
+  return settle().then(function () {
+    var html14 = app14.programList._html;
+    // 不管渲染成 muxed 还是 merge 卡片，点下载都要发 dyDetail
+    var act14 = /data-act="merge"/.test(html14) ? 'merge' : 'muxed';
+    var fakeCard = makeEl('div');
+    fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? '0' : null; };
+    var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? act14 : null; } };
+    var target = {
+      closest: function (sel) {
+        if (sel === 'button[data-act]') return btn;
+        if (sel === '.program-card') return fakeCard;
+        return null;
+      }
+    };
+    app14.programList._listeners.click({ target: target, stopPropagation: function () {} });
+    var job14 = app14.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
+    assert.ok(job14, '点击后应该发出下载任务');
+    assert.strictEqual(job14.msg.mode, 'dyDetail', '抖音合并卡片也走详情接口（不能走旧 jobMerge 混轨）');
+    assert.strictEqual(job14.msg.awemeId, CUR14, '按卡片自己的 awemeId 取详情');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');
