@@ -45,8 +45,17 @@ var refRule = rules.filter(function (r) {
     });
 })[0];
 assert.ok(refRule, '要有一条把 Referer 设成抖音域名的 modifyHeaders 规则');
-assert.ok(/douyinvod/.test(refRule.condition.urlFilter), '规则要匹配抖音 CDN');
-assert.strictEqual(refRule.condition.resourceTypes, undefined, '不写 resourceTypes：写了会匹配不到扩展发起的请求');
+var cond = refRule.condition || {};
+assert.ok(/douyinvod/.test(String(cond.urlFilter || '')) ||
+  (cond.requestDomains || []).some(function (d) { return /douyinvod/.test(d); }),
+  '规则要匹配抖音 CDN');
+assert.strictEqual(cond.resourceTypes, undefined, '不写 resourceTypes：写了会匹配不到扩展发起的请求');
+// 页面内 fetch（content.js）要能读到 CDN 响应：响应头补 CORS（带凭证）
+var respH = (refRule.action.responseHeaders || []);
+var acao = respH.filter(function (h) { return /^access-control-allow-origin$/i.test(h.header); })[0];
+var acac = respH.filter(function (h) { return /^access-control-allow-credentials$/i.test(h.header); })[0];
+assert.ok(acao && /douyin\.com/.test(acao.value), '要补 Access-Control-Allow-Origin: https://www.douyin.com');
+assert.ok(acac && /true/i.test(acac.value), '带凭证的请求必须同时补 Access-Control-Allow-Credentials: true');
 
 function readSeg(name) {
   var b = fs.readFileSync(path.join(__dirname, 'fixtures', 'hls', name));

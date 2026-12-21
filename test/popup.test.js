@@ -665,15 +665,16 @@ settle().then(function () {
   });
   return settle().then(function () {
     clickCard(app20, 0, 'muxed');
-    // 抖音 CDN 任务走后台队列（offscreen 扩展上下文 fetch + DNR Referer），
-    // 不再交给 chrome.downloads 直接下远端地址（那条路会落成 标题.txt）。
-    var q20 = app20.runtimeSent.filter(function (x) { return x && x.action === 'queueEnqueue'; }).pop();
-    assert.ok(q20, '点击后应该把抖音 CDN 任务加入队列');
-    assert.strictEqual(q20.task.kind, 'raw', '没有抓到分离音频轨时是 raw 任务');
-    assert.strictEqual(q20.task.filename, '文件名应该是这个标题.mp4', '文件名用视频标题');
-    assert.ok(q20.task.filename.indexOf('www.douyin.com') === -1, '文件名不能退回主机名');
-    assert.strictEqual(app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).length, 0,
-      '抖音 CDN 不能再走页面内 jobRaw（chrome.downloads 会落成 .txt）');
+    // 抖音 CDN 走页面内任务（fetchFull → 字节校验 → pageSave），由 DNR 规则补
+    // Referer + CORS 响应头；不再交给 chrome.downloads 直接下远端地址（会落成 标题.txt）。
+    var job20 = app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
+    assert.ok(job20, '点击后应该发出下载任务');
+    assert.strictEqual(job20.msg.mode, 'raw', '没有抓到分离音频轨时是 raw 任务');
+    assert.strictEqual(job20.msg.url, 'https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oFILENAMEV11TOKEN00000000001/?a=1');
+    assert.strictEqual(job20.msg.filename, '文件名应该是这个标题.mp4', '文件名用视频标题');
+    assert.ok(job20.msg.filename.indexOf('www.douyin.com') === -1, '文件名不能退回主机名');
+    assert.strictEqual(app20.runtimeSent.filter(function (x) { return x && x.action === 'queueEnqueue'; }).length, 0,
+      '抖音 CDN 不再走 offscreen 队列（403 拿不到字节），改走页面内带 CORS 的 fetch');
   });
 }).then(function () {
   // ---------- 21. 抖音单文件只有画面 → 带上页面抓到的分离音频轨，入队合并 ----------
@@ -719,12 +720,13 @@ settle().then(function () {
     var html21 = app21.programList._html;
     assert.ok(/data-act="muxed"/.test(html21), '当前视频仍出一张单文件下载卡片');
     clickCard21(app21, 0, 'muxed');
-    var q21 = app21.runtimeSent.filter(function (x) { return x && x.action === 'queueEnqueue'; }).pop();
-    assert.ok(q21, '点击后应该把任务加入队列');
-    assert.strictEqual(q21.task.kind, 'merge', '有分离音频轨时任务类型是 merge');
-    assert.strictEqual(q21.task.url, VIDEO21, '主地址是 feed 的单文件');
-    assert.strictEqual(q21.task.audioUrl, AUDIO21, '要带上当前视频的分离音频轨');
-    assert.strictEqual(q21.task.filename, '只有画面的那条.mp4', '文件名仍用视频标题');
+    var j21 = app21.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
+    assert.ok(j21, '点击后应该发出下载任务');
+    assert.strictEqual(j21.msg.mode, 'merge', '有分离音频轨时走页面内合并任务');
+    assert.strictEqual(j21.msg.videoUrl, VIDEO21, '视频地址是 feed 的单文件');
+    assert.strictEqual(j21.msg.audioUrl, AUDIO21, '要带上当前视频的分离音频轨');
+    assert.strictEqual(j21.msg.base, '只有画面的那条', '文件名基名用视频标题');
+    assert.strictEqual(j21.msg.skipIfMuxed, true, '单文件自带音轨时直接保存（由 jobMerge 探测）');
   });
 }).then(function () {
   console.log('所有断言通过 ✔');
@@ -737,7 +739,7 @@ settle().then(function () {
   console.log('  抖音 feed 的完整文件不被"有独立音频轨"否定，走单文件下载');
   console.log('  UNKNOWN / conflict 资源不进入当前视频卡片（身份优先于时间）');
   console.log('  旧上下文的迟到扫描结果被 contextVersion 丢弃');
-  console.log('  抖音 CDN 下载走队列（offscreen fetch），有分离音频轨时入队 merge');
+  console.log('  抖音 CDN 走页面内 fetch（DNR 补 CORS 头），有分离音频轨时走 merge');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

@@ -1871,16 +1871,11 @@
     //   带 cookie   → Failed to fetch（CDN 没回 Access-Control-Allow-Credentials）
     // 这是死结：要 cookie 就必须带凭证，带凭证就被 CORS 拦。chrome.downloads 是
     // 浏览器层的下载，不受 CORS 约束、cookie 照带，是唯一能通的路。
-    if (CDN_HOST.test(hostOf(job.url))) {
-      // 抖音 CDN 直链缺 Referer 回 403 文本页，chrome.downloads 会把它存成 标题.txt。
-      // 这类地址统一由弹窗入队、offscreen 扩展上下文 fetch（DNR 注入 Referer）下载；
-      // 走到这里说明是别的入口漏过来的 —— 明确报错，绝不再交给浏览器下载。
-      if (/(?:^|\.)douyinvod\.com$/i.test(hostOf(job.url))) {
-        return Promise.resolve({
-          ok: false,
-          error: '抖音 CDN 直链需要走后台下载队列（offscreen 带 Referer 拉取）—— 请重新在弹窗里点下载'
-        });
-      }
+    // 抖音 CDN（douyinvod.com）**不再走 chrome.downloads**（缺 Referer 会存成 标题.txt）：
+    // 走下面的页面内 fetch（fetchFull），由 DNR 规则补上 Referer 与 CORS 响应头，
+    // 拿到字节后过 looksLikeNonMedia / mediaSignatureOk / 完整性三道校验才保存。
+    // 只有图片类 CDN（douyinpic/byteimg）仍交给浏览器下载。
+    if (CDN_HOST.test(hostOf(job.url)) && !/(?:^|\.)douyinvod\.com$/i.test(hostOf(job.url))) {
       return bgDownload(job.url, job.filename).then(function () {
         return { ok: true, mode: 'download' };
       });
@@ -1996,15 +1991,35 @@
       if (shorts.length) {
         return { ok: false, error: '下载不完整，已中止合并：' + shorts.join('；') };
       }
-      report(job.id, 88, '正在合并音视频（不重新编码）…');
-      return window.MediaMuxer.merge(results[0].buffer, results[1].buffer).then(function (out) {
-        report(job.id, 95, '正在保存完整视频…');
-        var filename = job.base + '.' + out.ext;
-        return pageSave(job, filename, out.buffer, out.mime).then(function () {
-          return { ok: true, mode: 'merge', filename: filename };
+      var doMerge = function () {
+        report(job.id, 88, '正在合并音视频（不重新编码）…');
+        return window.MediaMuxer.merge(results[0].buffer, results[1].buffer).then(function (out) {
+          report(job.id, 95, '正在保存完整视频…');
+          var filename = job.base + '.' + out.ext;
+          return pageSave(job, filename, out.buffer, out.mime).then(function () {
+            return { ok: true, mode: 'merge', filename: filename };
+          });
         });
-      });
+      };
+      // 抖音单文件（play_addr）可能自带音轨：探一下轨道，有就直接保存它，别再叠音频
+      if (job.skipIfMuxed && window.MediaMuxer.probe) {
+        return window.MediaMuxer.probe(results[0].buffer).then(function (info) {
+          if (info && info.hasAudio) {
+            report(job.id, 95, '正在保存完整视频…');
+            var origName = job.base + '.mp4';
+            return pageSave(job, origName, results[0].buffer, 'video/mp4').then(function () {
+              return { ok: true, mode: 'merge', filename: origName };
+            });
+          }
+          return doMerge();
+        });
+      }
+      return doMerge();
     }).catch(function (err) {
+      // 抖音 CDN 不能退成"浏览器直接下载"（拿不到字节校验，只会存成网页/标题.txt）
+      if (isDouyinCdnUrl(job.videoUrl) || isDouyinPageUrl(job.videoUrl)) {
+        return { ok: false, error: '合并失败（' + (err && err.message || err) + '）—— 抖音 CDN 不走浏览器直下，请重新扫描后再试' };
+      }
       // Fallback: deliver the two raw streams separately (background downloads
       // first, which neither navigates the page nor triggers popup blockers).
       var delay = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
@@ -2102,15 +2117,33 @@
       if (shorts.length) {
         return { ok: false, error: '下载不完整，已中止合并：' + shorts.join('；') };
       }
-      report(job.id, 88, '正在合并音视频（不重新编码）…');
-      return window.MediaMuxer.merge(results[0].buffer, results[1].buffer).then(function (out) {
-        report(job.id, 95, '正在保存完整视频…');
-        var filename = job.base + '.' + out.ext;
-        return pageSave(job, filename, out.buffer, out.mime).then(function () {
-          return { ok: true, mode: 'merge', filename: filename };
+      var doMerge = function () {
+        report(job.id, 88, '正在合并音视频（不重新编码）…');
+        return window.MediaMuxer.merge(results[0].buffer, results[1].buffer).then(function (out) {
+          report(job.id, 95, '正在保存完整视频…');
+          var filename = job.base + '.' + out.ext;
+          return pageSave(job, filename, out.buffer, out.mime).then(function () {
+            return { ok: true, mode: 'merge', filename: filename };
+          });
         });
-      });
+      };
+      if (job.skipIfMuxed && window.MediaMuxer.probe) {
+        return window.MediaMuxer.probe(results[0].buffer).then(function (info) {
+          if (info && info.hasAudio) {
+            report(job.id, 95, '正在保存完整视频…');
+            var origName = job.base + '.mp4';
+            return pageSave(job, origName, results[0].buffer, 'video/mp4').then(function () {
+              return { ok: true, mode: 'merge', filename: origName };
+            });
+          }
+          return doMerge();
+        });
+      }
+      return doMerge();
     }).catch(function (err) {
+      if (isDouyinCdnUrl(job.videoUrl) || isDouyinPageUrl(job.videoUrl)) {
+        return { ok: false, error: '合并失败（' + (err && err.message || err) + '）—— 抖音 CDN 不走浏览器直下，请重新扫描后再试' };
+      }
       // Fallback: deliver the two raw streams separately (background downloads
       // first, which neither navigates the page nor triggers popup blockers).
       var delay = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };

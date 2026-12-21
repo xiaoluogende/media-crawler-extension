@@ -1134,13 +1134,16 @@
       // 有就原样保存，没有才合并，保证下下来的是「有声音的完整视频」。
       var sideAudio = isDouyinCdn(g.video.url) ? findCurrentAudio(pageContext.awemeId) : null;
       if (sideAudio) {
+        // 页面内合并：视频 + 音频两条都在页面上下文 fetch（DNR 补 CORS 头），
+        // 单文件自带音轨就直接存它，没有才用 MediaMuxer 合成。
         startJob('muxed-' + Date.now(), {
           mode: 'merge',
-          url: g.video.url,
+          videoUrl: g.video.url,
           audioUrl: sideAudio.url,
+          videoSize: g.video.size || 0,
           audioSize: sideAudio.size || 0,
-          filename: muxName,
-          expectedSize: g.video.size || 0
+          base: fileBase(g.rawTitle || g.title),
+          skipIfMuxed: true
         }, card);
         return;
       }
@@ -1273,10 +1276,10 @@
   // 通用站点（HLS / 单个媒体文件）的下载走后台队列：任务在 offscreen 文档里跑，
   // 用户关掉页面也不影响。B站 / 抖音 仍走原来的页面内路径（不动）。
   var queueTasks = [];
-  // 抖音 CDN（douyinvod.com）**必须走队列**：chrome.downloads 直接下远端地址时，
-  // DNR 的 Referer 规则不生效（实测落成「标题.txt」）；只有 offscreen 里扩展上下文
-  // fetch 才吃 DNR 规则、带得上凭证，再把字节存成 blob 交给浏览器。
-  var SPECIAL_HOST = /(?:^|\.)(?:douyinpic\.com|byteimg\.com|bilivideo\.com|hdslb\.com|bilibili\.com|douyin\.com)$/i;
+  // 抖音 CDN（douyinvod.com）走页面内任务（content.js 的 fetchFull → pageSave）：
+  // 由 DNR 规则给 douyinvod 响应补上 CORS 头（ACAO/ACAC），页面上下文 fetch 带
+  // Referer + cookie 就能读到字节；拿不到字节校验就绝不保存（不会再有 标题.txt）。
+  var SPECIAL_HOST = /(?:^|\.)(?:douyinvod\.com|douyinpic\.com|byteimg\.com|bilivideo\.com|hdslb\.com|bilibili\.com|douyin\.com)$/i;
 
   function queueHost(u) {
     try { return new URL(u).host; } catch (e) { return ''; }
