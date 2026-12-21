@@ -46,6 +46,30 @@
     return TOKENISH.test(last) ? last : '';
   }
 
+  // 媒体地址准入检查（下载卡片只收真正能下到字节的地址）。
+  //
+  // 抖音返回的地址里混着两类东西：
+  //   - 真媒体：CDN 上的 /video/tos/... 或已知 CDN 主机上的媒体文件；
+  //   - 跳转接口 / 页面：www.douyin.com/aweme/v1/play/?video_id=…、/aweme/v1/web/…
+  //     这类地址拿回来是网页（HTML/JSON），交给浏览器下载就是 标题.txt。
+  // 排序（把 CDN 排前面）不等于过滤 —— 只剩跳转接口时照样会选中它，所以必须显式拒绝。
+  var JUMP_API = /\/aweme\/v\d+\/(?:play|web)\b/i;
+  var MEDIA_EXT = /\.(?:mp4|m4v|mov|m4s|webm|mp3|m4a|aac|flac|ogg|wav)(?:\?|$)/i;
+  var DOUYIN_CDN = /(?:^|\.)(?:douyinvod\.com|douyinpic\.com|byteimg\.com|amemv\.com)$/i;
+  var DOUYIN_PAGE_HOST = /(?:^|\.)douyin\.com$/i;
+
+  function isAdmittedUrl(raw) {
+    if (!raw) return false;
+    var u;
+    try { u = new URL(String(raw)); } catch (e) { return false; }
+    if (!/^https?:$/.test(u.protocol)) return false;
+    if (JUMP_API.test(u.pathname)) return false;
+    if (MEDIA_PATH.test(u.pathname)) return true;
+    // 抖音网页主机上非 /video/tos/ 的地址一律不是媒体直链（页面、接口、跳转）
+    if (DOUYIN_PAGE_HOST.test(u.hostname)) return false;
+    return DOUYIN_CDN.test(u.hostname) && MEDIA_EXT.test(u.pathname);
+  }
+
   // 按 "aweme_id" 把响应切成一段段，**每一段的边界就是下一个 aweme 的开头**。
   //
   // 边界是必须的，不是讲究：早先写的是"从 aweme_id 往后截 8000 字找 token"，
@@ -117,6 +141,8 @@
     // **直链优先**：url_list 里偶尔混着 `www.douyin.com/aweme/v1/play/?video_id=…`
     // 这种跳转接口。拿它去 fetch 会拿到一个网页（实测存下来叫 www.douyin.com.txt），
     // 而不是视频。把带 /video/tos/ 的排到前面，其余留作最后手段。
+    // 准入过滤：跳转接口 / 页面地址一律不要（排序救不了"只剩跳转接口"的情况）。
+    urls = urls.filter(isAdmittedUrl);
     urls.sort(function (a, b) {
       var ra = /\/video\/tos\//i.test(a) ? 0 : 1;
       var rb = /\/video\/tos\//i.test(b) ? 0 : 1;
@@ -183,6 +209,7 @@
     parse: parse,
     parseDetail: parseDetail,
     parseDetailObject: parseDetailObject,
-    tokenOf: tokenOf
+    tokenOf: tokenOf,
+    isAdmittedUrl: isAdmittedUrl
   };
 });

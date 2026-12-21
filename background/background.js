@@ -82,7 +82,10 @@ function rememberPageTitle(tabId, title, since, source) {
 // 媒体**提前下好** —— 那些条目的 timestamp 早于 since，按时间筛正好漏掉它们。
 // 这里按归属筛：awemeAtCapture 等于这一条，就改成这一条的文案。
 function retitleByAweme(tabId, awemeId, title) {
-  if (!awemeId || !title) return;
+  if (!awemeId) return;
+  var mapped = (tabAwemeTitles[tabId] && tabAwemeTitles[tabId][awemeId]) || '';
+  if (mapped) title = mapped;
+  if (!title) return;
   if (typeof PageTitle === 'undefined' || !PageTitle.rank || PageTitle.rank(title) < 2) return;
   var store = mediaStore[tabId];
   if (!store) return;
@@ -157,6 +160,26 @@ const tabAwemeMap = {}; // tabId -> { token: awemeId }
 // 不上那个旧 token，节目区直接变空，只剩「其他媒体资源」在涨。
 const tabAwemeNow = {}; // tabId -> awemeId（可能是 ''，表示这个页面没有这个锚点）
 
+// 身份优先的归属模型（v1.1）：
+//   exact    — token 精确映射 / feed 对象自带 id（可下载、可显示）
+//   unknown  — 只有媒体地址，还没有可靠身份（**不再用"抓取时屏幕上是谁"猜**）
+//   conflict — 同一 token 被映射到两个不同的 awemeId（不显示、不下载）
+const tabAwemeTitles = {};    // tabId -> { awemeId: desc }：标题绑在身份上
+const tabAwemeConflicts = {}; // tabId -> { token: { kept, other, at } }
+const tabContextVersion = {}; // tabId -> 最近一次 pageInfo 的 contextVersion
+
+// 抖音网页主机上的页面 / 接口地址（例如 /aweme/v1/play/?video_id=… 跳转接口）：
+// 拿回来是网页，不是媒体 —— 不入库、不下载。
+function isDouyinPageUrl(url) {
+  try {
+    var x = new URL(String(url || ''));
+    if (!/(?:^|\.)douyin\.com$/i.test(x.hostname)) return false;
+    if (/\/video\/tos\//i.test(x.pathname)) return false;
+    if (/\.(?:mp4|m4v|mov|m4s|webm|mp3|m4a|aac|flac|ts|m3u8|mpd)(?:\?|$)/i.test(x.pathname)) return false;
+    return true;
+  } catch (e) { return false; }
+}
+
 // 媒体地址 -> 那个 per-aweme 的 token。规则只在 content/aweme.js 里写一处
 // （路径前缀有 `tos-cn-ve-15` 和 `tos-cn-ve-15c000-ce` 两种变体，见那个文件的注释）。
 function mediaTokenOf(url) {
@@ -199,16 +222,40 @@ function notifyPopups() {
 // 不纠正的话，预加载的那批会一直挂着"上一条"的归属和标题。
 function fixItemsByToken(tabId, token, awemeId) {
   if (!token || !awemeId) return;
+  if (tabAwemeConflicts[tabId] && tabAwemeConflicts[tabId][token]) return;
   var store = mediaStore[tabId];
   if (!store) return;
   var changed = false;
   var gid = 'dy:' + awemeId;
+  var title = (tabAwemeTitles[tabId] && tabAwemeTitles[tabId][awemeId]) || '';
   Object.keys(store).forEach(function (k) {
     var it = store[k];
     if (it.awemeToken !== token) return;
+    it.ownership = 'exact';
     it.awemeExact = true;
     if (it.awemeAtCapture !== awemeId) { it.awemeAtCapture = awemeId; changed = true; }
     if (it.groupId !== gid) { it.groupId = gid; changed = true; }
+    // 标题跟着身份走：映射到了谁，就用谁的 feed desc
+    if (title && it.pageTitle !== title) { it.pageTitle = title; changed = true; }
+  });
+  if (changed) schedulePersist();
+}
+
+// 同一 token 被映射到两个不同的 awemeId：不覆盖旧映射，把该 token 的条目标记成
+// 冲突（不显示、不下载）—— 宁可少显示，也不能张冠李戴。
+function markTokenConflict(tabId, token) {
+  var store = mediaStore[tabId];
+  if (!store) return;
+  var changed = false;
+  Object.keys(store).forEach(function (k) {
+    var it = store[k];
+    if (it.awemeToken !== token) return;
+    if (it.ownership !== 'conflict' || it.awemeExact) {
+      it.ownership = 'conflict';
+      it.awemeExact = false;
+      it.awemeAtCapture = '';
+      changed = true;
+    }
   });
   if (changed) schedulePersist();
 }
@@ -574,35 +621,56 @@ function betterTitle(prev, next) {
 }
 
 function addMediaItem(tabId, item) {
+  // 网页/跳转接口永远不是媒体：任何入口送来的 www.douyin.com/aweme/... 直接丢掉。
+  if (!item || !item.url || isDouyinPageUrl(item.url)) return;
   // 记下这条 URL 属于哪个视频 —— 地址里的 token 拿 tabAwemeMap 反查。
   if (!item.awemeToken) item.awemeToken = mediaTokenOf(item.url);
-  // 再记一个**时间归属**：抓它的那一刻，屏幕上正在放哪条。
-  //
-  // 这是 token 反查失效时的兜底。实测抖音首屏那批视频不是接口来的（RENDER_DATA
-  // 水合完就被清空了，读不到），所以它们根本没有 id↔token 映射 —— 反查必然落空，
-  // 于是"当前视频"筛不住任何东西，卡片里混着好几条。
-  // 推荐流是一屏一条、顺序播放，所以"它上屏期间被请求的媒体就是它的"这个推断
-  // 是成立的，而且不依赖抖音任何内部结构。
-  // 归属先看 token 反查（精确），拿不到才用时间猜（抓取时屏幕上是谁）。
-  //
-  // 顺序不能反：抖音会把下一条的媒体**提前下好**，那些字节是在当前视频还挂在
-  // 屏幕上时抓的 —— 时间猜测会把它算成当前这条，于是"标题对、内容不对"。
-  // 反查表来自 feed 响应，token 和 aweme_id 出自同一个对象，不可能错。
+  // 抖音：身份优先于时间。
+  //   exact   — token 反查命中 / feed 对象自带 aweme_id（desc 同源，标题也绑在身份上）
+  //   conflict— 同一 token 映射冲突
+  //   unknown — 其余一律未知：**不再用"抓取时屏幕上是谁"猜**
+  //             （预加载的下一条正是在当前视频还在屏幕上时被请求的，猜必错）。
+  var isDouyinLike = item.site === 'douyin' || !!item.awemeToken || item.origin === 'aweme';
   var tokId = (item.awemeToken && tabAwemeMap[tabId] && tabAwemeMap[tabId][item.awemeToken]) || '';
-  // awemeExact：这个归属是**反查出来的**（准），还是按时间猜的（会错）。
-  // 只有准的那些才配被改名 —— 猜错的条目一改名，就被"洗"成当前视频的标题，
-  // 看着像同一条，实际是别的视频的资源（实测：音频轨 9.0MB 对 4.8MB）。
-  item.awemeExact = !!tokId;
-  if (tokId) item.awemeAtCapture = tokId;
-  if (item.awemeAtCapture === undefined) item.awemeAtCapture = tabAwemeNow[tabId] || '';
+  var conflict = !!(item.awemeToken && tabAwemeConflicts[tabId] && tabAwemeConflicts[tabId][item.awemeToken]);
+  var feedId = (item.origin === 'aweme' && /^\d{15,25}$/.test(String(item.awemeAtCapture || '')))
+    ? String(item.awemeAtCapture) : '';
 
-  // 抖音：分组统一成 `dy:<aweme_id>`。
-  // feed 给的条目（groupId 自带 aweme_id）和网络抓到的条目（groupId 是按路径算的）
-  // 必须落进同一组，否则同一个视频会变成好几张卡片 —— 实测一次出现 4 张，
-  // 57.7MB / 209.4MB / 1.2MB 混在一起，根本分不清哪张是当前这条。
-  if (item.site === 'douyin' || item.awemeToken) {
-    var aid = tokId || item.awemeAtCapture || '';
-    if (aid) item.groupId = 'dy:' + aid;
+  if (isDouyinLike) {
+    if (conflict) {
+      item.ownership = 'conflict';
+      item.awemeExact = false;
+      item.awemeAtCapture = '';
+      if (item.awemeToken) item.groupId = 'dy:tok:' + item.awemeToken;
+    } else if (tokId || feedId) {
+      var aid = tokId || feedId;
+      item.ownership = 'exact';
+      item.awemeExact = true;
+      item.awemeAtCapture = aid;
+      item.groupId = 'dy:' + aid;
+      if (item.origin === 'aweme') {
+        if (!tabAwemeTitles[tabId]) tabAwemeTitles[tabId] = {};
+        if (item.pageTitle) tabAwemeTitles[tabId][aid] = item.pageTitle;
+      }
+      if (item.awemeToken) {
+        if (!tabAwemeMap[tabId]) tabAwemeMap[tabId] = {};
+        if (!tabAwemeMap[tabId][item.awemeToken]) tabAwemeMap[tabId][item.awemeToken] = aid;
+      }
+      var knownTitle = (tabAwemeTitles[tabId] && tabAwemeTitles[tabId][aid]) || '';
+      if (knownTitle) item.pageTitle = knownTitle;
+    } else {
+      item.ownership = 'unknown';
+      item.awemeExact = false;
+      item.awemeAtCapture = '';
+      // 同一 token 的画轨/音轨归一组（同一个视频的两条轨），但不归到任何 aweme 名下；
+      // 等 feed 映射迟到后再由 fixItemsByToken 升级成 dy:<aweme_id>。
+      if (item.awemeToken) item.groupId = 'dy:tok:' + item.awemeToken;
+    }
+  } else {
+    // 非抖音站点：保持原行为
+    item.awemeExact = !!tokId;
+    if (tokId) item.awemeAtCapture = tokId;
+    if (item.awemeAtCapture === undefined) item.awemeAtCapture = tabAwemeNow[tabId] || '';
   }
 
   if (!mediaStore[tabId]) mediaStore[tabId] = {};
@@ -619,6 +687,21 @@ function addMediaItem(tabId, item) {
     return;
   }
 
+  // 归属升级：unknown 可以升成 exact；conflict 粘住；exact 不被 unknown 覆盖
+  if (item.ownership) {
+    var cur = existing.ownership || '';
+    var take = false;
+    if (item.ownership === 'conflict') take = cur !== 'conflict';
+    else if (cur !== 'conflict' && item.ownership === 'exact') take = cur !== 'exact' || existing.awemeAtCapture !== item.awemeAtCapture;
+    else if (!cur && item.ownership === 'unknown') take = true;
+    if (take) {
+      existing.ownership = item.ownership;
+      existing.awemeExact = !!item.awemeExact;
+      existing.awemeAtCapture = item.awemeAtCapture || '';
+      if (item.groupId) existing.groupId = item.groupId;
+    }
+  }
+
   // Upgrade with stronger signals
   if (item.contentType && !existing.contentType) existing.contentType = item.contentType;
   // 标题**可以升级**，不能先到先得。
@@ -631,6 +714,11 @@ function addMediaItem(tabId, item) {
     // 会把先入库的旧标题一直压着 —— 表现就是"大小变了、名字还是上一个视频的"。
     if (item.origin === 'aweme') existing.pageTitle = item.pageTitle;
     else existing.pageTitle = betterTitle(existing.pageTitle, item.pageTitle);
+  }
+  // 身份确认之后标题一律用身份映射（feed desc），不再用抓取那一刻的页面标题
+  if (existing.ownership === 'exact' && existing.awemeAtCapture) {
+    var tMap = (tabAwemeTitles[tabId] && tabAwemeTitles[tabId][existing.awemeAtCapture]) || '';
+    if (tMap) existing.pageTitle = tMap;
   }
   if (item.quality && !existing.quality) existing.quality = item.quality;
   if (item.code && !existing.code) existing.code = item.code;
@@ -1020,17 +1108,28 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (msg.action === 'pageInfo') {
     var pTabId = sender.tab ? sender.tab.id : -1;
     if (pTabId >= 0) {
+      // 只接受当前版本的页面状态：快速连滑时旧版本迟到的消息不能覆盖新状态
+      if (msg.contextVersion !== undefined && msg.contextVersion !== null) {
+        var curVer = tabContextVersion[pTabId] || 0;
+        if (msg.contextVersion < curVer) return;
+        tabContextVersion[pTabId] = msg.contextVersion;
+      }
       if (msg.since !== undefined) tabPageSince[pTabId] = msg.since;
       // 标题到这一版可能才变真（document_start 那次只能是兜底名），所以：
       //   1. 记下它（换页面上下文就直接替换，同一上下文就升级）
       //   2. 把**这个页面里已经抓到的**条目补上名字 —— 不回填的话，先抓到的分片
       //      会一直冻着 "bilibili"/"douyin"，弹窗取到哪条全看运气，就是「时有时无」。
       if (msg.pageTitle) {
-        var how = rememberPageTitle(pTabId, msg.pageTitle, msg.since, msg.titleSource);
-        // 抖音（有 awemeId）改名只走 retitleByAweme —— 它只动反查确认过的条目。
-        // 时间窗那套（retitleItems）在这里会把"按时间猜错"的条目一起洗掉，
-        // 表现就是别的视频的音轨也挂上了当前标题。
-        if (msg.awemeId) retitleByAweme(pTabId, msg.awemeId, msg.pageTitle);
+        var tUse = msg.pageTitle;
+        if (msg.awemeId) {
+          // 抖音：标题绑在身份上 —— feed 的 desc（awemeMap 带来的）优先；
+          // 没有 desc 时仍用页面标题，但它是可被更好标题升级的，不写进身份表。
+          var mappedTitle = tabAwemeTitles[pTabId] && tabAwemeTitles[pTabId][msg.awemeId];
+          if (mappedTitle) tUse = mappedTitle;
+        }
+        var how = rememberPageTitle(pTabId, tUse, msg.since, msg.titleSource);
+        // 抖音（有 awemeId）改名只走 retitleByAweme —— 它只动身份确认过的条目。
+        if (msg.awemeId) retitleByAweme(pTabId, msg.awemeId, tUse);
         else if (how !== 'kept') retitleItems(pTabId, msg.pageTitle, msg.since, true);
       }
       // '' 是有意义的值（这个页面没有"当前视频"这个锚点），要如实记下来
@@ -1055,7 +1154,11 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       mediaCount: urls.length,
       withToken: urls.filter(function (u) { return !!store[u].awemeToken; }).length,
       currentAwemeId: tabAwemeNow[dTab],
-      awemeMapSize: Object.keys(tabAwemeMap[dTab] || {}).length
+      awemeMapSize: Object.keys(tabAwemeMap[dTab] || {}).length,
+      exactCount: urls.filter(function (u) { return store[u].ownership === 'exact'; }).length,
+      unknownCount: urls.filter(function (u) { return store[u].ownership === 'unknown'; }).length,
+      conflictTokens: Object.keys(tabAwemeConflicts[dTab] || {}).length,
+      contextVersion: tabContextVersion[dTab] || 0
     });
     return; // sync
   }
@@ -1063,10 +1166,22 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   // 内容脚本从 feed 接口响应里读出来的 视频id ↔ 媒体 token（见 tabAwemeMap）。
   if (msg.action === 'awemeMap') {
     var aTab = sender.tab ? sender.tab.id : -1;
-    if (aTab >= 0 && msg.token && msg.awemeId) {
+    if (aTab >= 0 && msg.token && /^\d{15,25}$/.test(String(msg.awemeId || ''))) {
+      var aId = String(msg.awemeId);
+      if (!tabAwemeTitles[aTab]) tabAwemeTitles[aTab] = {};
+      if (msg.desc) tabAwemeTitles[aTab][aId] = String(msg.desc);
       if (!tabAwemeMap[aTab]) tabAwemeMap[aTab] = {};
-      tabAwemeMap[aTab][msg.token] = msg.awemeId;
-      fixItemsByToken(aTab, msg.token, msg.awemeId);
+      var prevId = tabAwemeMap[aTab][msg.token];
+      if (prevId && prevId !== aId) {
+        // 同一 token 被映射到两个不同的视频：保留先到的映射，把该 token 的条目
+        // 标成冲突（不显示、不下载）—— 不能让它一会儿是 A 一会儿是 B。
+        if (!tabAwemeConflicts[aTab]) tabAwemeConflicts[aTab] = {};
+        tabAwemeConflicts[aTab][msg.token] = { kept: prevId, other: aId, at: Date.now() };
+        markTokenConflict(aTab, msg.token);
+        return;
+      }
+      tabAwemeMap[aTab][msg.token] = aId;
+      fixItemsByToken(aTab, msg.token, aId);
     }
     return;
   }
@@ -1131,6 +1246,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       media: items,
       awemeMap: tabAwemeMap[msg.tabId] || {},
       currentAwemeId: tabAwemeNow[msg.tabId],
+      contextVersion: tabContextVersion[msg.tabId] || 0,
       // 当前页面上下文的起点。popup 每次轮询都要刷，否则开着面板换视频时
       // 它一直用打开那一刻的值，上一个视频的资源会一直算在"当前页面"里。
       pageSince: tabPageSince[msg.tabId],
@@ -1317,6 +1433,11 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   // public file URLs). DASH streams are normally downloaded via the content script.
   if (msg.action === 'downloadDirect') {
     var dlTab = (sender && sender.tab && sender.tab.id !== undefined) ? sender.tab.id : -1;
+    // 网页/跳转地址一律不交给浏览器下载（拿到的只会是一张网页，存成 标题.txt）
+    if (!msg.url || !/^https?:\/\//i.test(msg.url) || isDouyinPageUrl(msg.url)) {
+      sendResponse({ success: false, error: '这个地址是网页/跳转链接，不是媒体直链，已拒绝下载 —— 请重新扫描后再试' });
+      return;
+    }
     chrome.storage.local.get('options', function (data) {
       var o = (data && data.options) || {};
       chrome.downloads.download({
@@ -1430,6 +1551,9 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
   delete tabPageTitles[tabId];
   delete tabPageSince[tabId];
   delete tabAwemeMap[tabId];
+  delete tabAwemeTitles[tabId];
+  delete tabAwemeConflicts[tabId];
+  delete tabContextVersion[tabId];
   if (tabCards[tabId]) { delete tabCards[tabId]; saveCards(); }
   schedulePersist();
 });
@@ -1439,6 +1563,9 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
   if (changeInfo.status === 'loading' && changeInfo.url) {
     delete mediaStore[tabId];
     delete tabAwemeMap[tabId];
+    delete tabAwemeTitles[tabId];
+    delete tabAwemeConflicts[tabId];
+    delete tabContextVersion[tabId];
     // 页面换了，旧卡片的「已下载」状态和页面内存里的成品都对不上了
     if (tabCards[tabId]) { delete tabCards[tabId]; saveCards(); }
     schedulePersist();

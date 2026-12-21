@@ -123,6 +123,10 @@
 
   // 内容脚本报上来的当前页面上下文：当前视频的 aweme id、当前笔记、切换时刻。
   var pageContext = { noteId: '', awemeId: '', since: 0 };
+  // 当前页面上下文版本（内容脚本每次真的换页/换片 +1）。旧版本的异步结果一律丢弃。
+  var currentContextVersion = 0;
+  // 因为归属未确认而暂时没显示的抖音资源数（状态栏提示用）
+  var pendingUnknownCount = 0;
   var lastNarrow = '';   // 这次收窄用的是哪条判据（显示在状态栏，排查用）
 
   // 视频 id → 媒体地址里的 token。内容脚本从 feed 接口响应里读出来（见 background.js
@@ -147,6 +151,17 @@
   function runScan(showHints) {
     var domPromise = contentReady ? scanDom() : Promise.resolve({});
     return domPromise.then(function (resp) {
+      // 上下文版本校验：内容脚本回的版本比已知的更旧 → 这是旧上下文的迟到扫描结果，
+      // 不能拿它覆盖新状态（快速连滑时前一条的异步结果最容易晚到）。
+      if (resp && resp.contextVersion !== undefined && resp.contextVersion !== null) {
+        if (resp.contextVersion < currentContextVersion) {
+          scheduleScan();
+          var se = new Error('stale-context');
+          se.stale = true;
+          throw se;
+        }
+        currentContextVersion = resp.contextVersion;
+      }
       playingSet = (resp && resp.playing) || [];
       pageContext = (resp && resp.context) || { noteId: '', since: 0 };
       return new Promise(function (resolve) {
@@ -168,15 +183,24 @@
       var shown = grouped.total;
       if (shown === 0) {
         if (showHints) {
-          showStatus('warn', '暂未捕获到媒体。请先在页面中播放视频/音频，再点「重新扫描」');
-          setEmpty('未捕获到媒体资源。\n请先在页面中播放，播放器开始加载后再扫描。');
+          if (pendingUnknownCount > 0) {
+            showStatus('info', '正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认）…');
+            setEmpty('正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认），拿到映射后会自动显示。');
+          } else {
+            showStatus('warn', '暂未捕获到媒体。请先在页面中播放视频/音频，再点「重新扫描」');
+            setEmpty('未捕获到媒体资源。\n请先在页面中播放，播放器开始加载后再扫描。');
+          }
         }
       } else {
         var n = groups.length;
         showStatus('ok', '当前页面 ' + shown + ' 个资源' + (n ? '，' + n + ' 个节目卡片' : '') +
           (lastNarrow ? ' · 归属 ' + lastNarrow : ''));
+        if (shown === 0 && pendingUnknownCount > 0) {
+          showStatus('info', '正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认）…');
+        }
       }
-    }).catch(function () {
+    }).catch(function (e) {
+      if (e && e.stale) return;   // 旧上下文的迟到结果：丢掉，等下一次扫描
       if (showHints) showStatus('error', '扫描失败，请刷新页面后重试');
     });
   }
@@ -201,6 +225,9 @@
         // 表现就是"视频卡片出现过一次就不再刷新"；点清除之后更糟，新来的媒体
         // 一条都匹配不上那个旧 token，节目区变空、只剩「其他媒体资源」在涨。
         // 后台没见过这个字段（undefined）时保留扫描时拿到的值。
+        if (resp && resp.contextVersion !== undefined && resp.contextVersion > currentContextVersion) {
+          currentContextVersion = resp.contextVersion;
+        }
         var prevAweme = pageContext.awemeId;
         if (resp && resp.currentAwemeId !== undefined) pageContext.awemeId = resp.currentAwemeId;
         // 轮询也兜一层：换片通知可能没收到（弹窗是后开的、或者后台刚醒）。
@@ -213,16 +240,21 @@
     });
   }
 
-  // 当前这个视频在媒体地址里的 token。表里找不到就返回空 —— 空表示"不知道"，
-  // 不表示"不属于"，调用方必须区别对待（不能拿它去筛东西）。
-  function currentAwemeToken() {
-    var id = pageContext.awemeId;
-    if (!id) return '';
+  // 当前这个视频在媒体地址里的全部 token（一个 aweme 可能有多条不同 token 的地址）。
+  // 表里找不到就返回空 —— 空表示"不知道"，不表示"不属于"。
+  function tokensOfAweme(id) {
+    var out = [];
+    if (!id) return out;
     var keys = Object.keys(awemeMap);
     for (var i = 0; i < keys.length; i++) {
-      if (awemeMap[keys[i]] === id) return keys[i];
+      if (awemeMap[keys[i]] === id) out.push(keys[i]);
     }
-    return '';
+    return out;
+  }
+
+  function currentAwemeToken() {
+    var t = tokensOfAweme(pageContext.awemeId);
+    return t[0] || '';
   }
 
   // 换片后自动重扫。防抖 250ms：快速连滑时别每一条都跑一遍完整扫描。
@@ -247,7 +279,10 @@
   // 拉一次最新状态并重画（内容没变就不动 DOM）。
   function refreshNow() {
     if (Object.keys(activeJobs).length > 0) return; // don't rebuild UI during jobs
+    var verAtStart = currentContextVersion;
     return fetchMedia().then(function (items) {
+      // 这次轮询期间上下文已经换了（版本涨了）→ 结果是旧的，丢掉
+      if (verAtStart !== currentContextVersion) return;
       items = items || [];
       var g = groupItems(items);
       if (signatureOf(items, g.groups) === lastSignature) {
@@ -296,27 +331,41 @@
     //
     // 认不出当前视频（没映射、别的站点、接口变了）时 tok 为空，一条都不筛 ——
     // 认不出只是"这次没收敛"，藏错却是把用户正看着的东西弄没了。
+    // 归属冲突的条目不参与任何卡片（同一 token 映射到两个视频，宁可不显示）
+    items = items.filter(function (it) { return it.ownership !== 'conflict'; });
+
+    // 身份优先于时间（v1.1）：当前视频的卡片只收**身份确认过**的资源 ——
+    //   - feed 条目（desc / 地址 / id 出自同一个对象）
+    //   - token 映射命中的条目（token 与 aweme_id 出自同一个 feed 对象）
+    //   - 后台标了 exact 且 aweme id 就是当前这条的条目
+    // 其余（unknown）不进入当前视频卡片：宁可等 100~300ms 映射到达，也不显示错的视频。
     var narrow = '未定';
-    var tok = currentAwemeToken();
-    if (tok) {
-      // 精确：token 和 aweme_id 出自同一个 feed 对象
-      items = items.filter(function (it) { return String(it.url || '').indexOf(tok) !== -1; });
-      narrow = 'token';
-    } else if (pageContext.awemeId) {
-      // 映射表里没有当前这条。实测抖音首屏那批视频不是接口来的（RENDER_DATA 水合完
-      // 就被清空），它们压根没有 id↔token 映射 —— 反查必然落空。
-      // 退一步用**时间归属**：在它上屏期间被请求的媒体就是它的。
-      // 但一条都对不上时**不许筛** —— 认不准就整批放行，宁可多显示，
-      // 也不要把面板清空（锚点可能比媒体请求晚到）。
-      var mine = items.filter(function (it) {
-        return it.awemeAtCapture && it.awemeAtCapture === pageContext.awemeId;
+    var curId = pageContext.awemeId;
+    if (curId) {
+      var toks = tokensOfAweme(curId);
+      var kept = [];
+      var pending = 0;
+      items.forEach(function (it) {
+        var exact = false;
+        if (it.origin === 'aweme' && it.awemeAtCapture === curId) exact = true;
+        else if (it.awemeExact === true && it.awemeAtCapture === curId) exact = true;
+        else if (toks.length) {
+          var u = String(it.url || '');
+          if (it.awemeToken && toks.indexOf(it.awemeToken) !== -1) exact = true;
+          else {
+            for (var ti = 0; ti < toks.length; ti++) {
+              if (u.indexOf(toks[ti]) !== -1) { exact = true; break; }
+            }
+          }
+        }
+        if (exact) kept.push(it);
+        else pending++;
       });
-      // 没有映射时，**只信 feed 给的条目**：它的 desc / 地址 / id 出自同一个对象，
-      // 而网络抓到的只能按时间猜（抖音预加载会把下一条算到当前头上）。
-      // 有权威条目就只留它，别把猜出来的一起掺进来。
-      var auth = mine.filter(function (it) { return it.origin === 'aweme'; });
-      if (auth.length) { items = auth; narrow = 'aweme'; }
-      else if (mine.length) { items = mine; narrow = '时间'; }
+      items = kept;
+      pendingUnknownCount = kept.length ? 0 : pending;
+      narrow = toks.length ? 'token' : (kept.length ? 'aweme' : '等待归属');
+    } else {
+      pendingUnknownCount = 0;
     }
     lastNarrow = narrow;
 
@@ -878,7 +927,9 @@
       mediaList.appendChild(emptyHint);
       emptyHint.textContent = allItems.length === 0
         ? '未捕获到媒体资源。请先在页面中播放，再点「重新扫描」。'
-        : '本页媒体均为 HLS/DASH 分片，已在上方「视频节目」中合并为完整视频卡片。';
+        : (pendingUnknownCount > 0
+          ? '正在等待视频归属信息（' + pendingUnknownCount + ' 个资源待确认），拿到映射后会自动显示。'
+          : '本页媒体均为 HLS/DASH 分片，已在上方「视频节目」中合并为完整视频卡片。');
       return;
     }
     if (filtered.length === 0) {

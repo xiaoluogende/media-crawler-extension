@@ -233,12 +233,16 @@
 
   // 把一份「含 aweme 对象的 JSON」吃进去：解析、记账、上报。返回认出的条数。
   // source: 'api' | 'ssr'
-  function ingestList(list, source) {
+  // sourceLength：原始响应文本的长度，只用于调试面板统计。以前这里直接读
+  // `text.length` —— 但 text 既不是参数也不在作用域里，每次都抛 ReferenceError，
+  // 于是后面的 MC_AWEME 一条都没发出去（id ↔ token 映射整条链在入口就断了）。
+  function ingestList(list, source, sourceLength) {
     if (!list || !list.length) return 0;
+    sourceLength = Number(sourceLength) || 0;
     if (source === 'api') dyStats.feedParsed = list.length;
 
-    if (source === 'ssr') { dyStats.ssrHits++; dyStats.ssrSize = text.length; }
-    else { dyStats.feedHits++; dyStats.feedSize = text.length; }
+    if (source === 'ssr') { dyStats.ssrHits++; dyStats.ssrSize = sourceLength; }
+    else { dyStats.feedHits++; dyStats.feedSize = sourceLength; }
 
     for (var j = 0; j < list.length; j++) {
       dyKnown[list[j].id] = list[j].desc || '';
@@ -278,7 +282,7 @@
         return { id: x.id, token: x.token, desc: '' };
       });
     }
-    return ingestList(list, source);
+    return ingestList(list, source, String(text || '').length);
   }
 
   function reportAwemes(text) { return ingestAwemes(text, 'api'); }
@@ -306,7 +310,7 @@
               ? window.AwemeMap.parseDetailObject(data) : [];
             dyStats.feedHead = 'json-hook';   // 走的是页面自己的 .json()，没读原始文本
             dyStats.feedErr = '';
-            ingestList(list, 'api');
+            ingestList(list, 'api', 0);
             dyPanel();
           }).catch(function (e) {
             dyStats.feedErr = 'json-hook:' + (e && e.message);

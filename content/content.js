@@ -816,9 +816,10 @@
     var id = activeAwemeId();
     var rec = id && awemeRecs[id];
     if (!rec || !rec.urls || !rec.urls.length) return [];
-    // 只上报像媒体的地址。混进跳转接口的话，下载会存下一个网页。
-    var MEDIA_LIKE = /\/video\/tos\/|\.mp4(\?|$)|\.m4s(\?|$)|\.webm(\?|$)/i;
-    return rec.urls.filter(function (u) { return MEDIA_LIKE.test(String(u)); }).map(function (u) {
+    // 只上报通过准入检查的媒体地址（跳转接口 / 页面地址一律不要 —— 拿回来是网页）。
+    var admit = (window.AwemeMap && window.AwemeMap.isAdmittedUrl) ? window.AwemeMap.isAdmittedUrl
+      : function (u) { return /\/video\/tos\//i.test(String(u)); };
+    return rec.urls.filter(function (u) { return admit(u); }).map(function (u) {
       return {
         url: u,
         tag: 'video',
@@ -1112,7 +1113,11 @@
   // popup 判定"哪些媒体属于当前这个页面"用的是**时间**：切换笔记那一刻之后才被
   // 请求过的，就属于当前页面。这比拍一个"最近 N 秒"的窗口有依据 —— 窗口多宽是猜的，
   // 而"这次切换之后"是事实。
-  var pageCtx = { href: location.href, noteId: activeNoteId(), awemeId: activeAwemeId(), since: Date.now() };
+  // contextVersion：每次"页面上下文真的换了"（地址 / 当前视频 / 播放源）就 +1。
+  // 后台和弹窗只接受当前版本的上下文，旧版本迟到的消息（快速连滑时前一条的异步
+  // 扫描结果、延迟的 pageInfo）不能覆盖新状态。
+  var contextVersionSeq = 0;
+  var pageCtx = { href: location.href, noteId: activeNoteId(), awemeId: activeAwemeId(), since: Date.now(), contextVersion: 0 };
 
   function sendPageInfo(fresh) {
     // fresh=true：强制重算名字。抖音换条之后正文是**后渲染**的，切换那一刻算出来的
@@ -1127,7 +1132,8 @@
       pageUrl: location.href,
       noteId: pageCtx.noteId,
       awemeId: pageCtx.awemeId,
-      since: pageCtx.since
+      since: pageCtx.since,
+      contextVersion: pageCtx.contextVersion
     }).catch(function () {});
   }
 
@@ -1185,7 +1191,9 @@
 
     var hrefChanged = location.href !== pageCtx.href;
     var aweme = activeAwemeId();
-    var awemeChanged = !!aweme && !!lastAweme && aweme !== lastAweme;
+    // '' → 有值 也算换片：document_start 时锚点还没渲染，lastAweme 是 ''。
+    // 旧写法要求 lastAweme 非空，导致第一条视频的 id 永远报不上去（归属恒为未知）。
+    var awemeChanged = !!aweme && aweme !== lastAweme;
     if (aweme) lastAweme = aweme;
     var token = playingToken();
     var tokenChanged = !!token && !!lastToken && token !== lastToken;
@@ -1203,7 +1211,7 @@
       // 只有**真的换了页面上下文**才推进 since：它是 popup 用来划分"这条媒体属于
       // 当前这个视频"的时间边界，标题变一下不能把它冲掉，否则页面上早先抓到的
       // 媒体会被当成上一个视频的。
-      pageCtx = { href: location.href, noteId: activeNoteId(), awemeId: aweme, since: Date.now() };
+      pageCtx = { href: location.href, noteId: activeNoteId(), awemeId: aweme, since: Date.now(), contextVersion: ++contextVersionSeq };
       debugLog('switch', { from: hrefChanged ? 'href' : (awemeChanged ? 'awemeId' : 'currentSrc') });
       // 抖音换条那一下，页面上的文案还是上一条的（DOM 后渲染），document.title 又
       // 根本不变 —— 所以 500ms 的轮询永远发现不了"标题该换了"。这里补一次延迟重算。
@@ -1588,6 +1596,11 @@
   // Best-effort fallback chain when in-page fetch/mux cannot complete:
   // background download first, then in-page navigation as the last resort.
   function fallbackDownload(url, filename) {
+    // 网页 / 抖音 CDN 直链不能退成"浏览器直接下载"：前者存下来是网页（标题.txt），
+    // 后者缺 Referer 回 403 文本页 —— 拿不到字节校验，宁可直接报错。
+    if (isDouyinPageUrl(url) || isDouyinCdnUrl(url)) {
+      return Promise.reject(new Error('这个地址只能走页面内抓取，不能交给浏览器直接下载（会存成网页）'));
+    }
     return bgDownload(url, filename).catch(function () {
       return mainNavigate(url, filename);
     });
@@ -1613,7 +1626,10 @@
       chrome.runtime.sendMessage({
         action: 'awemeMap',
         awemeId: d.awemeId,
-        token: d.token
+        token: d.token,
+        // desc 一起给后台：标题要绑在身份上（awemeId → desc），不能靠请求到达时的
+        // 页面全局标题 —— 请求和换片不同步，A 的媒体晚到时会拿到 B 的标题。
+        desc: d.desc || ''
       }).catch(function () {});
       return;
     }
@@ -1731,6 +1747,55 @@
     return /^\s*<(!doctype|html|head|body|script|\?xml)/i.test(head);
   }
 
+  // 下载到的字节是不是"网页 / 文本"而不是媒体。比只看 HTML 标记更严：
+  //   - Content-Type 是 text/* 或 JSON/XML/JS → 直接拒；
+  //   - 开头是 HTML / XML / JSON 对象 → 拒；
+  //   - 开头是纯文本（前 32 字节全是可打印 ASCII、又没有已知媒体魔数）→ 拒。
+  // 不能只认 HTML：CDN 过期时回的可能是纯文本 / JSON 错误体。
+  function looksLikeNonMedia(buf, contentType) {
+    var ct = String(contentType || '').toLowerCase();
+    if (/^text\/|application\/(?:json|xml|javascript|xhtml)/.test(ct)) return true;
+    if (!buf || !buf.byteLength) return false;
+    if (looksLikeMarkup(buf)) return true;
+    var u8 = new Uint8Array(buf);
+    var n = Math.min(64, u8.length);
+    var head = '';
+    for (var i = 0; i < n; i++) head += String.fromCharCode(u8[i]);
+    if (/^\s*\{/.test(head)) return true;
+    if (mediaSignatureOk(buf)) return false;
+    var printable = 0, m = Math.min(32, u8.length);
+    for (var j = 0; j < m; j++) {
+      var c = u8[j];
+      if (c === 9 || c === 10 || c === 13 || (c >= 32 && c <= 126)) printable++;
+    }
+    return m > 0 && printable / m > 0.9;
+  }
+
+  // 已知媒体容器的魔数（不靠单一签名：MP4/fMP4、WebM、TS、MP3、FLAC、OGG、图片…）。
+  // 只要开头对不上任何一种，就不该被当成媒体文件保存。
+  function mediaSignatureOk(buf) {
+    if (!buf || buf.byteLength < 8) return false;
+    var u8 = new Uint8Array(buf);
+    function ascii(off, str) {
+      if (off + str.length > u8.length) return false;
+      for (var i = 0; i < str.length; i++) if (u8[off + i] !== str.charCodeAt(i)) return false;
+      return true;
+    }
+    // ISO BMFF：4 字节长度 + box 类型（ftyp / moof / styp / sidx / mdat / moov / free）
+    if (ascii(4, 'ftyp') || ascii(4, 'moof') || ascii(4, 'styp') || ascii(4, 'sidx') ||
+        ascii(4, 'mdat') || ascii(4, 'moov') || ascii(4, 'free')) return true;
+    if (ascii(0, 'ID3') || ascii(0, 'RIFF') || ascii(0, 'OggS') || ascii(0, 'FLV') || ascii(0, 'fLaC')) return true;
+    if (u8[0] === 0x1A && u8[1] === 0x45 && u8[2] === 0xDF && u8[3] === 0xA3) return true;   // WebM / MKV
+    if (u8[0] === 0x47 && (u8.length < 189 || u8[188] === 0x47)) return true;                 // MPEG-TS
+    if (u8[0] === 0xFF && (u8[1] & 0xE0) === 0xE0) return true;                               // MP3 / ADTS
+    if (u8[0] === 0x89 && ascii(1, 'PNG')) return true;
+    if (u8[0] === 0xFF && u8[1] === 0xD8) return true;                                        // JPEG
+    if (ascii(0, 'GIF8')) return true;
+    return false;
+  }
+  window.__mcIsNonMedia = looksLikeNonMedia;
+  window.__mcMediaSigOk = mediaSignatureOk;
+
   function hostOf(u) {
     try { return new URL(u).host; } catch (e) { return String(u || '').slice(0, 40); }
   }
@@ -1739,10 +1804,34 @@
   // 只针对抖音的 CDN：B站 的页面内 fetch 是通的，别把它一起改了。
   var CDN_HOST = /(?:^|\.)(?:douyinvod\.com|douyinpic\.com|byteimg\.com)$/i;
 
+  // 抖音网页主机上的页面 / 接口地址（例如 `www.douyin.com/aweme/v1/play/?video_id=…`
+  // 这个跳转接口）：它返回的是一张网页，不是视频 —— 绝不能交给浏览器下载。
+  function isDouyinPageUrl(u) {
+    try {
+      var x = new URL(String(u || ''));
+      if (!/(?:^|\.)douyin\.com$/i.test(x.hostname)) return false;
+      if (/\/video\/tos\//i.test(x.pathname)) return false;
+      if (/\.(?:mp4|m4v|mov|m4s|webm|mp3|m4a|aac|flac|ts|m3u8|mpd)(?:\?|$)/i.test(x.pathname)) return false;
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function isDouyinCdnUrl(u) {
+    try { return CDN_HOST.test(new URL(String(u || '')).hostname); } catch (e) { return false; }
+  }
+
   function jobRaw(job) {
     // 把主机名写进进度文案：下载失败时一眼就能看出用的是哪条地址 ——
     // 是 CDN 直链（douyinvod.com）还是页面地址（www.douyin.com），修法完全不同。
     report(job.id, 3, '正在连接 ' + hostOf(job.url) + '…');
+
+    // 网页 / 跳转接口不是媒体：直接拒绝，别 fetch、更别交给浏览器下载。
+    if (!/^https?:\/\//i.test(String(job.url || '')) || isDouyinPageUrl(job.url)) {
+      return Promise.resolve({
+        ok: false,
+        error: '这个地址是网页/跳转链接（' + hostOf(job.url) + '），不是媒体直链 —— 请重新扫描后再试'
+      });
+    }
 
     // 媒体 CDN 一律走**浏览器下载层**（chrome.downloads），不走页面内 fetch。
     //
@@ -1760,10 +1849,16 @@
       var pctv = p.total ? 5 + Math.min(85, (p.loaded / p.total) * 85) : (p.stage === 'connecting' ? 5 : 30);
       report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total));
     }).then(function (r) {
-      if (looksLikeMarkup(r.buffer)) {
+      if (looksLikeNonMedia(r.buffer, r.contentType)) {
         return {
           ok: false,
-          error: '下载到的不是媒体（像是网页或错误页）—— 链接可能已过期，或该地址需要页面 Referer'
+          error: '下载到的不是媒体（服务器返回的是网页/文本）—— 链接可能已过期，或该地址需要页面 Referer'
+        };
+      }
+      if (!mediaSignatureOk(r.buffer)) {
+        return {
+          ok: false,
+          error: '下载到的内容不是媒体文件（缺少 MP4/媒体文件头）—— 链接可能已过期，请重新扫描后再试'
         };
       }
       // 字节数对不上就**别存**。以前 expectedSize 是 0 的时候，这里会把第一个分片
@@ -2171,8 +2266,10 @@
             context: {
               noteId: pageCtx.noteId,
               awemeId: activeAwemeId() || pageCtx.awemeId,
-              since: pageCtx.since
-            }
+              since: pageCtx.since,
+              contextVersion: pageCtx.contextVersion
+            },
+            contextVersion: pageCtx.contextVersion
           });
         })
         .catch(function (e) {

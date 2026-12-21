@@ -137,9 +137,14 @@ var MIXED = JSON.stringify({
   }]
 });
 var mixedUrls = A.parseDetail(MIXED)[0].urls;
-assert.ok(mixedUrls[0].indexOf('/video/tos/') !== -1,
-  '带 /video/tos/ 的直链要排在跳转接口前面（否则下载会存下一个网页）');
-assert.ok(mixedUrls[1].indexOf('douyin.com/aweme/v1/play') !== -1, '跳转接口仍然保留作最后手段');
+assert.strictEqual(mixedUrls.length, 1, '跳转接口要直接过滤掉（拿回来是网页，不是视频）');
+assert.ok(mixedUrls[0].indexOf('/video/tos/') !== -1, '只留 CDN 直链');
+assert.ok(!/aweme\/v1\/play/.test(mixedUrls.join(' ')), '跳转接口不能留在下载地址里');
+assert.strictEqual(A.isAdmittedUrl('https://www.douyin.com/aweme/v1/play/?video_id=x'), false, '跳转接口不准入');
+assert.strictEqual(A.isAdmittedUrl('https://www.douyin.com/video/7700000000000000012'), false, '视频页面地址不准入');
+assert.strictEqual(A.isAdmittedUrl('https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/TOKEN12345678901234567890/?a=1'), true, 'CDN 直链准入');
+assert.strictEqual(A.isAdmittedUrl('javascript:alert(1)'), false, '非 http(s) 不准入');
+assert.strictEqual(A.isAdmittedUrl('not a url'), false, '解析不了的地址不准入');
 
 // ---------- 8. 首屏 RENDER_DATA：URL 编码的 JSON ----------
 // 实测推荐页整页刷新后 feedHits=0 而 ssr=true —— 首屏那批视频不走接口，是服务端
