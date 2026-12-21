@@ -127,6 +127,7 @@ var V_SMALL = 'https://v3-web.douyinvod.com/bbb/2222/video/tos/cn/small.mp4'; //
 function boot(opts) {
   opts = opts || {};
   var doc = makeDocument();
+  var tabSent = [];
   var intervals = [];
 
   var sandbox = {
@@ -158,6 +159,7 @@ function boot(opts) {
       tabs: {
         query: function (q, cb) { cb([{ id: 1, url: opts.pageUrl || 'https://www.douyin.com/?recommend=1' }]); },
         sendMessage: function (tabId, msg, cb) {
+          tabSent.push({ tabId: tabId, msg: msg });
           if (msg.action === 'ping') { cb({ ok: true }); return; }
           if (msg.action === 'scan') {
             var scanResp = { media: [], playing: opts.playing || [],
@@ -186,7 +188,7 @@ function boot(opts) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), sandbox, { filename: rel });
   });
   return {
-    sandbox: sandbox, doc: doc, opts: opts,
+    sandbox: sandbox, doc: doc, opts: opts, tabSent: tabSent,
     programList: doc.getElementById('program-list'),
     // 手动催一次 popup 的轮询（startPolling 注册的那个回调）
     poll: function () { intervals.forEach(function (fn) { fn(); }); }
@@ -629,6 +631,42 @@ settle().then(function () {
         assert.ok(/77\.0MB/.test(app19.programList._html), '新版本的扫描结果正常应用');
       });
     });
+  });
+}).then(function () {
+  // ---------- 20. 下载文件名用干净标题（rawTitle），不能退回主机名 ----------
+  // 程序卡片的 group 以前只有 title、没有 rawTitle：disambiguateTitles 给重名卡片
+  // 加 " · 尾巴" 之后，或者 fileBase(undefined) 退回主机名 —— 文件名会变成
+  // www.douyin.com.mp4。现在 rawTitle 是干净标题，文件名用它。
+  function clickCard(app, gidx, act) {
+    var fakeCard = makeEl('div');
+    fakeCard.getAttribute = function (k) { return k === 'data-gidx' ? String(gidx) : null; };
+    var btn = { disabled: false, getAttribute: function (k) { return k === 'data-act' ? act : null; } };
+    var target = {
+      closest: function (sel) {
+        if (sel === 'button[data-act]') return btn;
+        if (sel === '.program-card') return fakeCard;
+        return null;
+      }
+    };
+    app.programList._listeners.click({ target: target, stopPropagation: function () {} });
+  }
+  var CUR20 = '7720000000000000020';
+  var app20 = boot({
+    currentAwemeId: CUR20,
+    awemeMap: (function () { var m = {}; m['oFILENAMEV11TOKEN00000000001'] = CUR20; return m; })(),
+    media: [
+      Object.assign(muxed('https://v26-web-prime.douyinvod.com/video/tos/cn/tos-cn-ve-15/oFILENAMEV11TOKEN00000000001/?a=1', 10, [ago(70)]), {
+        pageTitle: '文件名应该是这个标题', origin: 'aweme',
+        groupId: 'dy:' + CUR20, awemeAtCapture: CUR20
+      })
+    ]
+  });
+  return settle().then(function () {
+    clickCard(app20, 0, 'muxed');
+    var job20 = app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'job'; }).pop();
+    assert.ok(job20, '应该发出下载任务');
+    assert.strictEqual(job20.msg.filename, '文件名应该是这个标题.mp4', '文件名用视频标题');
+    assert.ok(job20.msg.filename.indexOf('www.douyin.com') === -1, '文件名不能退回主机名');
   });
 }).then(function () {
   console.log('所有断言通过 ✔');

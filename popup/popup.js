@@ -225,11 +225,14 @@
         // 表现就是"视频卡片出现过一次就不再刷新"；点清除之后更糟，新来的媒体
         // 一条都匹配不上那个旧 token，节目区变空、只剩「其他媒体资源」在涨。
         // 后台没见过这个字段（undefined）时保留扫描时拿到的值。
-        if (resp && resp.contextVersion !== undefined && resp.contextVersion > currentContextVersion) {
-          currentContextVersion = resp.contextVersion;
-        }
+        // 后台的上下文版本比弹窗已知的旧 → 它带的 currentAwemeId 也是旧的，
+        // 不能覆盖扫描刚拿到的更新的 awemeId（快速连滑时最容易撞上）。
+        var respVer = (resp && resp.contextVersion !== undefined && resp.contextVersion !== null)
+          ? resp.contextVersion : currentContextVersion;
+        var staleCtx = respVer < currentContextVersion;
+        if (respVer > currentContextVersion) currentContextVersion = respVer;
         var prevAweme = pageContext.awemeId;
-        if (resp && resp.currentAwemeId !== undefined) pageContext.awemeId = resp.currentAwemeId;
+        if (resp && resp.currentAwemeId !== undefined && !staleCtx) pageContext.awemeId = resp.currentAwemeId;
         // 轮询也兜一层：换片通知可能没收到（弹窗是后开的、或者后台刚醒）。
         if (prevAweme !== pageContext.awemeId) scheduleScan();
         // 「当前页面」的时间边界也要每次刷 —— 同一个道理：开着面板换视频时，
@@ -468,7 +471,10 @@
       // 而抖音合并要页面内 fetch，CORS 死结必然失败，最后退成"浏览器直接下载"，
       // 跨域时 download 属性被忽略，文件名变成主机名（实测存成 douyin.com）。
       if (g.video && g.video.muxed && g.video.origin === 'aweme') g.audio = null;
-      g.title = bestTitleOf(g) || getHost(currentTabUrl) || '媒体节目';
+      // rawTitle 是**干净标题**（不带 disambiguateTitles 加的 · 尾巴）：下载文件名用它。
+      // 以前这里只设了 title、没设 rawTitle，下载时 fileBase(undefined) 会退回主机名。
+      g.rawTitle = bestTitleOf(g) || getHost(currentTabUrl) || '媒体节目';
+      g.title = g.rawTitle;
       return g;
     });
     // 图集卡片：按捕获顺序（≈ 页面加载顺序）保留笔记里的图片次序，并去掉
@@ -1092,7 +1098,7 @@
       startJob('muxed-' + Date.now(), {
         mode: 'raw',
         url: g.video.url,
-        filename: fileBase(g.rawTitle) + '.mp4',
+        filename: fileBase(g.rawTitle || g.title) + '.mp4',
         expectedSize: g.video.size || 0
       }, card);
       return;

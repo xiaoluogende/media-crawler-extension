@@ -194,6 +194,38 @@ assert.strictEqual(h.byUrl(U_R1, TAB12).awemeAtCapture, '7700000000000002001', '
 assert.strictEqual(h.byUrl(U_R2, TAB12).awemeAtCapture, '7700000000000002002', 'B 仍归 B，不被最后一次切换改写');
 assert.strictEqual(h.mediaResponse(TAB12).currentAwemeId, '7700000000000002001', '当前视频回到 A');
 
+// ---------- 13. feed 条目没有 desc 时不能拿页面标题占住身份标题 ----------
+var TAB13 = 32;
+var TOK13 = 'oEMPTYDESC000000000000000013';
+var U13 = CDN + TOK13 + '/?a=1';
+var ID13 = '7700000000000003001';
+h.msg({ action: 'pageInfo', pageTitle: '抖音', pageUrl: 'https://www.douyin.com/?recommend=1',
+  noteId: '', awemeId: ID13, since: 1, contextVersion: 1 }, TAB13);
+h.msg({ action: 'addDomMedia', items: [{
+  url: U13, tag: 'video', origin: 'aweme', groupId: 'dy:' + ID13, awemeAtCapture: ID13,
+  pageTitle: '', size: 1000, awemeToken: TOK13
+}] }, TAB13);
+var i13 = h.byUrl(U13, TAB13);
+assert.ok(i13, 'feed 条目要入库');
+assert.strictEqual(i13.ownership, 'exact', 'feed 自带 id → exact');
+assert.strictEqual(i13.pageTitle, '', '没有 desc 时标题留空，不能拿页面标题（"抖音"）凑数');
+h.msg({ action: 'pageInfo', pageTitle: '这条真正的文案', pageUrl: 'https://www.douyin.com/?recommend=1',
+  noteId: '', awemeId: ID13, since: 1, contextVersion: 2 }, TAB13);
+assert.strictEqual(h.byUrl(U13, TAB13).pageTitle, '这条真正的文案', '页面标题随后到了，exact 条目要能补上');
+
+// ---------- 14. 只有 desc 没有 token：标题照样更新，映射等下次 ----------
+var TAB14 = 33;
+var TOK14 = 'oNOTOKENDESC0000000000000014';
+var U14 = CDN + TOK14 + '/media-video-hvc1/?a=1';
+var ID14 = '7700000000000004001';
+h.msg({ action: 'awemeMap', awemeId: ID14, token: TOK14 }, TAB14);
+h.response(U14, { contentType: 'video/mp4', length: 200, tabId: TAB14 });
+assert.strictEqual(h.byUrl(U14, TAB14).ownership, 'exact');
+h.msg({ action: 'awemeMap', awemeId: ID14, token: '', desc: '后到的 desc 文案' }, TAB14);
+assert.strictEqual(h.byUrl(U14, TAB14).pageTitle, '后到的 desc 文案',
+  '没 token 但有 desc：已归属该 id 的条目要改名');
+assert.strictEqual(h.byUrl(U14, TAB14).ownership, 'exact', '归属状态不受影响');
+
 console.log('所有断言通过 ✔');
 console.log('  抖音归属只认身份：token 映射 / feed 自带 id；不再按"抓取时屏幕上是谁"猜');
 console.log('  未确认的资源是 UNKNOWN，等映射迟到后自动升级成 exact（分组、标题一起纠正）');

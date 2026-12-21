@@ -648,9 +648,14 @@ function addMediaItem(tabId, item) {
       item.awemeExact = true;
       item.awemeAtCapture = aid;
       item.groupId = 'dy:' + aid;
-      if (item.origin === 'aweme') {
-        if (!tabAwemeTitles[tabId]) tabAwemeTitles[tabId] = {};
-        if (item.pageTitle) tabAwemeTitles[tabId][aid] = item.pageTitle;
+      if (item.origin === 'aweme' && item.pageTitle) {
+        // 只把真正像标题的 desc 写进身份表：空串 / 站点名（"抖音"）不能占住标题，
+        // 否则后面页面给的真标题永远顶不上来。
+        var canRank = typeof PageTitle !== 'undefined' && PageTitle.rank;
+        if (!canRank || PageTitle.rank(item.pageTitle) >= 2) {
+          if (!tabAwemeTitles[tabId]) tabAwemeTitles[tabId] = {};
+          tabAwemeTitles[tabId][aid] = item.pageTitle;
+        }
       }
       if (item.awemeToken) {
         if (!tabAwemeMap[tabId]) tabAwemeMap[tabId] = {};
@@ -1166,10 +1171,15 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   // 内容脚本从 feed 接口响应里读出来的 视频id ↔ 媒体 token（见 tabAwemeMap）。
   if (msg.action === 'awemeMap') {
     var aTab = sender.tab ? sender.tab.id : -1;
-    if (aTab >= 0 && msg.token && /^\d{15,25}$/.test(String(msg.awemeId || ''))) {
+    if (aTab >= 0 && /^\d{15,25}$/.test(String(msg.awemeId || ''))) {
       var aId = String(msg.awemeId);
       if (!tabAwemeTitles[aTab]) tabAwemeTitles[aTab] = {};
       if (msg.desc) tabAwemeTitles[aTab][aId] = String(msg.desc);
+      // 没有 token（抽不出来）时：只更新身份标题，映射等下次带 token 的响应
+      if (!msg.token) {
+        if (msg.desc) retitleByAweme(aTab, aId, String(msg.desc));
+        return;
+      }
       if (!tabAwemeMap[aTab]) tabAwemeMap[aTab] = {};
       var prevId = tabAwemeMap[aTab][msg.token];
       if (prevId && prevId !== aId) {
@@ -1218,7 +1228,9 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
         // feed 里的地址自带 aweme_id，比"抓取时屏幕上是谁"更准 —— 直接用它
         awemeAtCapture: raw.awemeAtCapture,
         pageUrl: raw.pageUrl || '',
-        pageTitle: raw.pageTitle || pageTitleOf(tId),
+        // feed 条目（origin aweme）的标题只能是它自己的 desc：没 desc 就留空，
+        // 不能拿"抓取那一刻的页面标题"凑数（那可能是别的视频的文案）。
+        pageTitle: raw.pageTitle || (raw.origin === 'aweme' ? '' : pageTitleOf(tId)),
         contentType: '',
         // feed 给的准确字节数 —— 下载端靠它判断完整性
         size: raw.size || 0,
