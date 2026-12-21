@@ -1835,12 +1835,33 @@
     return String(s || '').replace(/[\\/:*?"<>|\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
   }
 
+  // 像「阿抖」那样在页面上下文里拉字节：plain fetch（不带 cookie）失败再试带 cookie。
+  // 不走 isolated 通道（它是扩展上下文，和网页请求的头不一样）。
+  function dyFetchPage(url, onProgress) {
+    function viaMain(cred) {
+      return mainPing().then(function (alive) {
+        if (!alive) throw new Error('页面脚本无响应');
+        return mainFetch(url, onProgress, { credentials: cred });
+      });
+    }
+    return viaMain('omit').catch(function (e1) {
+      return viaMain('include').catch(function (e2) {
+        throw new Error('页面内抓取失败：' + (e2 && e2.message || e1 && e1.message || '未知错误'));
+      });
+    });
+  }
+
   function jobDyDetail(job) {
+    var wantId = String(job.awemeId || '');
     report(job.id, 3, '正在获取视频信息…');
-    return douyinDetail(job.awemeId).then(function (data) {
+    return douyinDetail(wantId).then(function (data) {
       var info = dyDetailInfo(data);
       if (!info || !info.urls.length) {
         throw new Error('详情接口没有返回可用的视频地址（可能需要登录，或接口被限制）');
+      }
+      // 详情接口返回的必须是请求的那个视频（防止接口/参数错位拿到别的视频）
+      if (info.id && wantId && info.id !== wantId) {
+        throw new Error('详情接口返回的视频 id（' + info.id + '）与请求的不一致（' + wantId + '）');
       }
       var base = dySafeName(info.title) || dySafeName(job.base) || dySafeName(job.title) || 'douyin';
       var filename = base + '.mp4';
@@ -1851,7 +1872,7 @@
         }
         var url = info.urls[idx++];
         report(job.id, 8, '正在下载（候选 ' + idx + '/' + info.urls.length + '）…');
-        return fetchFull(url, 0, function (p) {
+        return dyFetchPage(url, function (p) {
           var pctv = p.total ? 10 + Math.min(78, (p.loaded / p.total) * 78) : (p.stage === 'connecting' ? 10 : 40);
           report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total));
         }).then(function (r) {

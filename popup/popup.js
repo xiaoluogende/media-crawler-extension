@@ -1039,10 +1039,17 @@
     // 抖音混流短视频：按当前视频 id 现取详情接口的权威地址再下载
     // （feed 列表里的 play_addr 直接 GET 会 403；详情接口的标题和地址同源）。
     if (act === 'muxed') {
-      if (isDouyinCdn(g.video.url) && pageContext.awemeId) {
+      // 目标视频 id 绑定到**这张卡片自己的分组**（dy:<awemeId>，来自 feed 同一条
+      // 记录的 desc/地址/id），不再用全局的"当前锚点" —— 快速滑动时锚点可能已经
+      // 指到下一条，详情接口就会取到下一条的数据（阿抖也是按每个视频容器自己的
+      // id 绑定的，不靠全局当前视频）。
+      var gidMux = String(g.id || '');
+      var idFromCard = /^dy:(\d{15,25})$/.test(gidMux) ? gidMux.replace('dy:', '') : '';
+      var targetId = idFromCard || pageContext.awemeId;
+      if (isDouyinCdn(g.video.url) && targetId) {
         startJob('muxed-' + Date.now(), {
           mode: 'dyDetail',
-          awemeId: pageContext.awemeId,
+          awemeId: targetId,
           base: fileBase(g.rawTitle || g.title),
           title: g.rawTitle || g.title
         }, card);
@@ -1168,11 +1175,13 @@
       directDownload(item.url, filename);
       return;
     }
-    // 抖音 feed 条目（play_addr）同样走详情接口：标题与可用地址同源
-    if (item.origin === 'aweme' && pageContext.awemeId) {
+    // 抖音 feed 条目（play_addr）同样走详情接口：用**这个条目自己的** aweme id
+    if (item.origin === 'aweme' && (item.awemeAtCapture || pageContext.awemeId)) {
+      var rawId = /^\d{15,25}$/.test(String(item.awemeAtCapture || ''))
+        ? String(item.awemeAtCapture) : pageContext.awemeId;
       startJob('raw-' + Date.now(), {
         mode: 'dyDetail',
-        awemeId: pageContext.awemeId,
+        awemeId: rawId,
         base: fileBase(item.pageTitle || ''),
         title: item.pageTitle || ''
       }, null);
