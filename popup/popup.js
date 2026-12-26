@@ -1346,7 +1346,8 @@
         statusText = '排队中…';
         if (total > 0) metrics = '<div class="queue-metrics"><span class="queue-chip">' + formatSize(total) + '</span></div>';
       } else if (t.status === 'done') {
-        statusText = '完成' + (t.skipped ? '（缺 ' + t.skipped + ' 个分片）' : '');
+        statusText = '完成' + (t.skipped ? '（缺 ' + t.skipped + ' 个分片）' : '') +
+          (t.resumed ? '（续传 ' + t.resumed + ' 片）' : '');
         var finalSize = t.fileSize || loaded || total;
         if (finalSize) metrics = '<div class="queue-metrics"><span class="queue-chip">' + formatSize(finalSize) + '</span></div>';
       } else if (t.status === 'cancelled') {

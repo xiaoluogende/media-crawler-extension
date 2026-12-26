@@ -942,6 +942,8 @@ function finishQueueTask(taskId, ok, err, extra) {
     if (err) t.error = err;
     if (extra.filename) t.filename = extra.filename;
     if (extra.skipped) t.skipped = extra.skipped;
+    // 断点续传：这一轮有多少片是从本地缓存读的（0 / undefined 表示全新下载）
+    if (extra.resumed) t.resumed = extra.resumed;
     if (extra.fileSize) {
       t.fileSize = extra.fileSize;
       // 成品字节数就是最终大小：HLS 没有总大小时，完成后也能显示准确数字
@@ -1465,7 +1467,8 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (msg.action === 'queueDone') {
     finishQueueTask(msg.taskId, !!msg.ok, msg.error || '', {
       filename: msg.filename, skipped: msg.skipped, fileSize: msg.fileSize, via: msg.via,
-      buildMode: msg.buildMode, cancelled: !!msg.cancelled, saveCancelled: !!msg.saveCancelled
+      buildMode: msg.buildMode, cancelled: !!msg.cancelled, saveCancelled: !!msg.saveCancelled,
+      resumed: msg.resumed
     });
     return;
   }

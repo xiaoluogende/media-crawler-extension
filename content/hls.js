@@ -292,15 +292,126 @@
     };
   }
 
+  // ---------------------------------------------------------------
+  // 分片缓存（断点续传）
+  // ---------------------------------------------------------------
+  // 为什么要它：1 小时 HLS 有几千个分片，第 N 片失败（网络断、地址过期、缺片太多）
+  // 之后重下要把前面几千片全部重拉一遍 —— 失败一次的代价是几十分钟。
+  // 做法：分片下载成功就落盘（OPFS，存储层由调用方通过 deps.segmentCache 注入，
+  // 本模块保持纯数据模块），下次同一个清单再跑时命中就跳过网络。
+  //
+  // 键怎么定（这里错了会静默拼出错文件，所以规则写死）：
+  //   - 分片地址带 CDN token，会过期 → 键里**只用 sequence + 字节范围**，
+  //     绝不用完整 URL（token 一变就全部 miss，等于没有缓存）。
+  //   - 命中还要过「路径 / 字节范围 / 长度」三项校验（见 cacheHitOk）——
+  //     认不准就不复用：宁可重下这一片，也不能把别的片子拼进来。
+  //   - 缺片（null）不写缓存（写进去下次也是缺，白占空间）。
+  //   - **取消 / 失败都保留缓存**：用户点取消后改天再下是常见场景，已拿到的分片
+  //     丢掉就是白下几分钟。磁盘占用由存储层的 TTL + 总量上限兜底（见 shared/seg-cache.js）。
+  function pathOf(uri) {
+    var s = String(uri || '');
+    var q = s.indexOf('?');
+    if (q !== -1) s = s.slice(0, q);
+    var h = s.indexOf('#');
+    if (h !== -1) s = s.slice(0, h);
+    return s;
+  }
+
+  function rangeKey(r) {
+    return (r && r.length) ? '@' + r.start + '-' + r.length : '';
+  }
+
+  function segCacheKey(seg) {
+    return 'g' + seg.sequence + rangeKey(seg.range);
+  }
+
+  function initCacheKey(mp) {
+    return 'init' + rangeKey(mp && mp.map && mp.map.range);
+  }
+
+  function cacheMeta(uri, range, buf) {
+    return { v: 1, p: pathOf(uri), r: rangeKey(range), n: buf.byteLength };
+  }
+
+  // 命中判定：路径、字节范围、长度三项全对得上才算命中。
+  // 长度这一项同时挡住「写了一半的文件」（进程被回收 / 取消时截断）。
+  function cacheHitOk(hit, uri, range) {
+    if (!hit || !hit.meta || !hit.buf) return false;
+    var m = hit.meta;
+    if (m.v !== 1) return false;
+    if (m.p !== pathOf(uri)) return false;
+    if ((m.r || '') !== rangeKey(range)) return false;
+    if (typeof m.n !== 'number' || m.n !== hit.buf.byteLength) return false;
+    if (!hit.buf.byteLength) return false;
+    return true;
+  }
+
+  // 取一个分片：先看缓存，命中就跳过网络；没命中照旧下载（重试 / 刷新清单那套不变），
+  // 成功后写回缓存。缓存读写失败一律降级成「没有缓存」—— 它只是加速，
+  // 绝不能让下载因此失败。
+  function loadSegment(seg, fetchBuffer, keyCache, refresh, isCancelled, store, acc) {
+    function download() {
+      return fetchOneSegment(seg, fetchBuffer, keyCache, 0, refresh, isCancelled).then(function (buf) {
+        // 取消也照写：已经拿到的字节落盘，下次重下能续上（磁盘占用有 TTL + 上限兜底）
+        if (!store || !buf) return buf;
+        var meta = cacheMeta(seg.uri, seg.range, buf);
+        var putP;
+        try { putP = Promise.resolve(store.put(segCacheKey(seg), meta, buf)); }
+        catch (e) { putP = Promise.reject(e); }
+        return putP.then(function (ok) {
+          if (ok && acc) acc.stored++;
+          return buf;
+        }, function () { return buf; });
+      });
+    }
+    if (!store) return download();
+    var getP;
+    try { getP = Promise.resolve(store.get(segCacheKey(seg))); }
+    catch (e) { getP = Promise.reject(e); }
+    return getP.then(function (hit) {
+      if (isCancelled && isCancelled()) throw cancelError();
+      if (cacheHitOk(hit, seg.uri, seg.range)) {
+        if (acc) { acc.cached++; acc.cachedBytes += hit.buf.byteLength; }
+        return hit.buf;
+      }
+      return download();
+    }, function () { return download(); });
+  }
+
+  // EXT-X-MAP（fMP4 的 init 段）同样进缓存：它小，但地址一样会过期。
+  function loadInit(mp, opts, fetchBuffer, store, acc) {
+    function download() {
+      return fetchBuffer(mp.map.uri, opts).then(function (buf) {
+        if (!store || !buf) return buf;
+        var meta = cacheMeta(mp.map.uri, mp.map.range, buf);
+        var putP;
+        try { putP = Promise.resolve(store.put(initCacheKey(mp), meta, buf)); }
+        catch (e) { putP = Promise.reject(e); }
+        return putP.then(function () { return buf; }, function () { return buf; });
+      });
+    }
+    if (!store) return download();
+    var getP;
+    try { getP = Promise.resolve(store.get(initCacheKey(mp))); }
+    catch (e) { getP = Promise.reject(e); }
+    return getP.then(function (hit) {
+      if (cacheHitOk(hit, mp.map.uri, mp.map.range)) {
+        if (acc) { acc.cached++; acc.cachedBytes += hit.buf.byteLength; }
+        return hit.buf;
+      }
+      return download();
+    }, function () { return download(); });
+  }
+
   // 下载 [from, to) 这一段分片（并发 6），按顺序返回。
-  function downloadRange(pl, from, to, fetchBuffer, keyCache, refresh, isCancelled) {
+  function downloadRange(pl, from, to, fetchBuffer, keyCache, refresh, isCancelled, store, acc) {
     var out = new Array(to - from);
     var cursor = from;
     function worker() {
       if (isCancelled && isCancelled()) return Promise.reject(cancelError());
       if (cursor >= to) return Promise.resolve();
       var idx = cursor++;
-      return fetchOneSegment(pl.segments[idx], fetchBuffer, keyCache, 0, refresh, isCancelled).then(function (buf) {
+      return loadSegment(pl.segments[idx], fetchBuffer, keyCache, refresh, isCancelled, store, acc).then(function (buf) {
         out[idx - from] = buf;
         return worker();
       }, function (err) {
@@ -340,7 +451,11 @@
   //
   // onProgress(percent, label, stats)：stats = { loaded, total }（字节）。
   // 第三个参数是后加的，老调用方只接两个参数也不受影响。
-  function downloadBatched(pl, fetchBuffer, keyCache, onProgress, startPct, endPct, onBatch, batchSize, refresh, isCancelled) {
+  //
+  // store / acc（可选）：分片缓存。acc = { cached, cachedBytes, stored } 统计，
+  // stats 里多带一个 cached（这一轨累计命中缓存的字节）—— 调用方算速率时要把
+  // 它从「已下载」里扣掉，否则续传时会把读本地缓存的速度当成下载速度。
+  function downloadBatched(pl, fetchBuffer, keyCache, onProgress, startPct, endPct, onBatch, batchSize, refresh, isCancelled, store, acc) {
     var total = pl.segments.length;
     var bytesTotal = playlistTotalBytes(pl);
     var bytesLoaded = 0;
@@ -350,8 +465,10 @@
     function report() {
       if (isCancelled && isCancelled()) throw cancelError();
       var p = startPct + (done / total) * (endPct - startPct);
-      onProgress && onProgress(p, '下载分片（' + done + '/' + total + '）',
-        { loaded: bytesLoaded, total: bytesTotal });
+      var label = '下载分片（' + done + '/' + total + '）';
+      if (acc && acc.cached) label += '，已续传 ' + acc.cached + ' 片';
+      onProgress && onProgress(p, label,
+        { loaded: bytesLoaded, total: bytesTotal, cached: (acc && acc.cachedBytes) || 0 });
     }
     report();
     var chain = Promise.resolve();
@@ -359,7 +476,7 @@
       (function (from, to) {
         chain = chain.then(function () {
           if (isCancelled && isCancelled()) throw cancelError();
-          return downloadRange(pl, from, to, fetchBuffer, keyCache, refresh, isCancelled).then(function (bufs) {
+          return downloadRange(pl, from, to, fetchBuffer, keyCache, refresh, isCancelled, store, acc).then(function (bufs) {
             if (isCancelled && isCancelled()) throw cancelError();
             done += bufs.length;
             if (bufs.skipped) skipped += bufs.skipped;
@@ -377,7 +494,7 @@
     return chain.then(function () { return skipped; });
   }
 
-  function downloadPlaylist(pl, fetchBuffer, keyCache, onProgress, startPct, endPct, refresh, isCancelled) {
+  function downloadPlaylist(pl, fetchBuffer, keyCache, onProgress, startPct, endPct, refresh, isCancelled, store, acc) {
     var total = pl.segments.length;
     var bytesTotal = playlistTotalBytes(pl);
     var bytesLoaded = 0;
@@ -390,8 +507,10 @@
     function report(label) {
       if (isCancelled && isCancelled()) throw cancelError();
       var pct = startPct + (done / total) * (endPct - startPct);
-      onProgress && onProgress(pct, label + '（' + done + '/' + total + '）',
-        { loaded: bytesLoaded, total: bytesTotal });
+      var text = label + '（' + done + '/' + total + '）';
+      if (acc && acc.cached) text += '，已续传 ' + acc.cached + ' 片';
+      onProgress && onProgress(pct, text,
+        { loaded: bytesLoaded, total: bytesTotal, cached: (acc && acc.cachedBytes) || 0 });
     }
 
 
@@ -400,7 +519,7 @@
       if (cursor >= total) return Promise.resolve();
       var idx = cursor++;
       var seg = pl.segments[idx];
-      return fetchOneSegment(seg, fetchBuffer, keyCache, 0, refresh, isCancelled).then(function (buf) {
+      return loadSegment(seg, fetchBuffer, keyCache, refresh, isCancelled, store, acc).then(function (buf) {
         results[idx] = buf;
         if (buf && buf.byteLength) bytesLoaded += buf.byteLength;
         done++;
@@ -579,14 +698,49 @@
     var isCancelled = (deps && typeof deps.isCancelled === 'function') ? deps.isCancelled : null;
     function checkCancel() { if (isCancelled && isCancelled()) throw cancelError(); }
 
+    // 可选的分片缓存工厂（断点续传）：{ open(scope) -> Promise<store|null> }，
+    // store = { get(key) -> Promise<{meta,buf}|null>, put(key, meta, buf) -> Promise<bool> }。
+    // 不给就完全没有缓存，行为与旧版逐字节一致。
+    //
+    // 作用域（scope）怎么取：角色 + 媒体清单地址的**路径部分**（去掉 query）。
+    // 地址里的 CDN token 会过期，用它当 scope 等于每次都换新目录、永远命中不了；
+    // 而路径对同一部片是稳定的。真正防「拼错片」的是每片 meta 里的路径校验（cacheHitOk）。
+    var cacheFactory = (deps && deps.segmentCache && typeof deps.segmentCache.open === 'function')
+      ? deps.segmentCache : null;
+    var openedStores = [];
+    function openStore(role, url) {
+      if (!cacheFactory) return Promise.resolve(null);
+      var p;
+      try { p = Promise.resolve(cacheFactory.open(role + ':' + pathOf(url))); }
+      catch (e) { p = Promise.reject(e); }
+      return p.then(function (s) {
+        if (s) openedStores.push(s);
+        return s || null;
+      }, function () { return null; });   // 开不了缓存 ≠ 下载失败，降级成无缓存
+    }
+    // 成功才清缓存；失败 / 取消**故意保留** —— 留着下次续传。
+    function clearStores() {
+      var chain = Promise.resolve();
+      openedStores.forEach(function (s) {
+        chain = chain.then(function () {
+          if (!s || typeof s.clear !== 'function') return null;
+          return Promise.resolve(s.clear()).catch(function () { return null; });
+        });
+      });
+      return chain;
+    }
+    // 整任务累计的缓存统计（跨视频轨 + 音频轨）
+    var acc = { cached: 0, cachedBytes: 0, stored: 0 };
+
     // 整个任务累计的下载字节数。分两条轨（视频 + 音频）时，各自的分片进度从 0 重新
     // 计数，所以 prepare 里要把「前一条轨已下载的字节」加回来，否则进度里的已下载量
     // 会在切到音轨时突然归零。
-    var stats = { loaded: 0, total: 0 };
+    // cached：其中有多少字节是从本地缓存读的 —— 调用方算速率时要扣掉它。
+    var stats = { loaded: 0, total: 0, cached: 0 };
     function pct(p, l) {
       checkCancel();
       onProgress && onProgress(Math.max(0, Math.min(100, p)), l,
-        { loaded: stats.loaded, total: stats.total });
+        { loaded: stats.loaded, total: stats.total, cached: stats.cached });
     }
     var totalSkipped = 0;
 
@@ -621,21 +775,23 @@
           });
         }
 
-        function fetchInit(mp) {
+        function fetchInit(mp, store) {
           if (!mp.map) return Promise.resolve(null);
           var opts = {};
           var rh = rangeHeader(mp.map.range);
           if (rh) opts.range = rh;
-          return fetchBuffer(mp.map.uri, opts);
+          return loadInit(mp, opts, fetchBuffer, store, acc);
         }
 
         // 取一个播放列表的「可封装输入」：
         //   TS  → 边下载边转封装，每批 24 个分片，喂完就丢（峰值只留输出）
         //   fMP4→ 整批下载（分片本身就是输出），配 EXT-X-MAP 的 init
-        function prepare(mp, initBuf, sPct, ePct, refresh) {
+        function prepare(mp, initBuf, sPct, ePct, refresh, store) {
           var baseLoaded = stats.loaded;   // 前一条轨（比如视频）已经下了多少字节
           function track(p, l, s) {
             if (s && typeof s.loaded === 'number') stats.loaded = baseLoaded + s.loaded;
+            // 缓存字节是整任务累计的（acc 跨轨共享），不能像 loaded 那样加 base
+            if (s && typeof s.cached === 'number') stats.cached = s.cached;
             pct(p, l);
           }
           if (mp.container === 'ts') {
@@ -643,18 +799,19 @@
             return downloadBatched(mp, fetchBuffer, keyCache, track, sPct, ePct, function (bufs) {
               checkCancel();
               for (var i = 0; i < bufs.length; i++) tx.push(bufs[i]);
-            }, 24, refresh, isCancelled).then(function (skipped) {
+            }, 24, refresh, isCancelled, store, acc).then(function (skipped) {
               var res = tx.finish();
               res.skipped = skipped || 0;
               return res;
             });
           }
-          return downloadPlaylist(mp, fetchBuffer, keyCache, track, sPct, ePct, refresh, isCancelled).then(function (segs) {
+          return downloadPlaylist(mp, fetchBuffer, keyCache, track, sPct, ePct, refresh, isCancelled, store, acc).then(function (segs) {
             return { init: initBuf, frags: segs.filter(function (b) { return b; }), skipped: segs.skipped || 0 };
           });
         }
 
-        // 地址过期时的刷新器：重新拉媒体播放清单，按 sequence 对上号
+        // 地址过期时的刷新器：重新拉媒体播放清单，按 sequence 对上号。
+        // 续传时同样靠它：缓存里没有的分片还是要走网络，旧地址可能已经 403。
         var mainRefresh = makeRefresher(fetchText, variantUrl);
         var audioRefresh = audioUrl ? makeRefresher(fetchText, audioUrl) : null;
 
@@ -667,13 +824,17 @@
           var mainBytes = playlistTotalBytes(pl);
           var audioBytes = audioPl ? playlistTotalBytes(audioPl) : 0;
           stats.total = (mainBytes && (!audioPl || audioBytes)) ? mainBytes + audioBytes : 0;
-          return fetchInit(pl);
-        }).then(function (mainInit) {
-          return prepare(pl, mainInit, 10, 70, mainRefresh).then(function (mainPrep) {
-            if (!audioPl) return { main: mainPrep, audio: null };
-            return fetchInit(audioPl).then(function (ai) {
-              return prepare(audioPl, ai, 40, 70, audioRefresh).then(function (audioPrep) {
-                return { main: mainPrep, audio: audioPrep };
+          return openStore('v', variantUrl);
+        }).then(function (mainStore) {
+          return fetchInit(pl, mainStore).then(function (mainInit) {
+            return prepare(pl, mainInit, 10, 70, mainRefresh, mainStore).then(function (mainPrep) {
+              if (!audioPl) return { main: mainPrep, audio: null };
+              return openStore('a', audioUrl).then(function (audioStore) {
+                return fetchInit(audioPl, audioStore).then(function (ai) {
+                  return prepare(audioPl, ai, 40, 70, audioRefresh, audioStore).then(function (audioPrep) {
+                    return { main: mainPrep, audio: audioPrep };
+                  });
+                });
               });
             });
           });
@@ -710,9 +871,17 @@
       });
     }).then(function (out) {
       checkCancel();
-      if (out && typeof out === 'object' && totalSkipped) out.skipped = totalSkipped;
-      pct(100, '完成');
-      return out;
+      if (out && typeof out === 'object') {
+        if (totalSkipped) out.skipped = totalSkipped;
+        // 续传统计带给调用方（队列文案 / 诊断用）
+        out.resumed = acc.cached;
+        out.resumedBytes = acc.cachedBytes;
+      }
+      // 只有真的合成成功才清缓存；失败 / 取消走不到这里，缓存留着给下次续传
+      return clearStores().then(function () {
+        pct(100, '完成');
+        return out;
+      });
     });
   }
 
@@ -760,7 +929,14 @@
       assembleFmp4: assembleFmp4,
       decryptAes128: decryptAes128,
       concatBuffers: concatBuffers,
-      stripStyp: stripStyp
+      stripStyp: stripStyp,
+      // 分片缓存（断点续传）的键与命中判定
+      pathOf: pathOf,
+      rangeKey: rangeKey,
+      segCacheKey: segCacheKey,
+      initCacheKey: initCacheKey,
+      cacheMeta: cacheMeta,
+      cacheHitOk: cacheHitOk
     }
   };
 });

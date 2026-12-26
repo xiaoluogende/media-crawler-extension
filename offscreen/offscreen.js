@@ -484,6 +484,23 @@
     });
   }
 
+  // ---- 分片缓存（断点续传）----
+  // 1 小时 HLS 有几千个分片，第 N 片失败之后重下要把前面几千片全部重拉一遍。
+  // 分片下好就落 OPFS（shared/seg-cache.js），下次同一个清单再跑时命中就跳过网络。
+  // 键怎么算、命中怎么校验在 hls.js（loadSegment / cacheHitOk），这里只管接线。
+  // 任何失败都降级成「没有缓存」—— 缓存只是加速，绝不能让下载因此失败。
+  var segCache = null;
+  function getSegCache() {
+    if (segCache) return Promise.resolve(segCache);
+    try {
+      if (typeof McSegCache === 'undefined' || !McSegCache || typeof McSegCache.create !== 'function') {
+        return Promise.resolve(null);
+      }
+      segCache = McSegCache.create();
+      return Promise.resolve(segCache);
+    } catch (e) { return Promise.resolve(null); }
+  }
+
   // ---- 跑一个任务 ----
   function runTask(task) {
     var id = task.id;
@@ -504,12 +521,18 @@
 
     // stats: { loaded, total }（字节）。不传表示「这一步没有新的字节」——
     // 速率计不更新，超过 1.5 秒自然回落到 0（封装 / 保存阶段就该显示 0）。
+    // stats.cached（可选）：loaded 里有多少字节是从本地分片缓存读的（续传）。
+    // 速率计只认**网络**字节 = loaded - cached，否则续传时会把读本地磁盘的速度
+    // 当成下载速度显示（几 GB/s 的假速度）。界面上的「已下载」仍用 loaded，
+    // 那才是用户关心的「已经拿到多少」。
     function progress(pct, label, stats) {
       checkCancel();
       if (stats) {
         if (typeof stats.loaded === 'number') loaded = stats.loaded;
         if (typeof stats.total === 'number' && stats.total > 0) total = stats.total;
-        meter.update(loaded);
+        var cachedBytes = (typeof stats.cached === 'number' && stats.cached > 0) ? stats.cached : 0;
+        var netBytes = loaded - cachedBytes;
+        meter.update(netBytes > 0 ? netBytes : 0);
       }
       var now = Date.now();
       if (now - lastReport < 120 && pct < 100) return;
@@ -537,12 +560,21 @@
       checkCancel();
       if (task.kind === 'hls') {
         if (!window.HlsHandler) throw new Error('HLS 模块未加载');
-        return window.HlsHandler.processPlaylist(task.url, {
-          fetchText: function (u) { return fetchText(u, ctrl && ctrl.signal); },
-          fetchBuffer: function (u, o) { return fetchBuffer(u, o, ctrl && ctrl.signal); },
-          sink: sink,
-          isCancelled: isCancelled
-        }, progress);
+        // 断点续传：先清过期 / 超总量的缓存目录，再把缓存工厂交给 hls.js。
+        // 拿不到缓存（OPFS 不可用 / 模块没加载）就照旧无缓存下载，行为不变。
+        return getSegCache().then(function (cache) {
+          var pre = (cache && typeof cache.sweep === 'function') ? cache.sweep() : Promise.resolve(null);
+          return pre.then(function () {
+            checkCancel();
+            return window.HlsHandler.processPlaylist(task.url, {
+              fetchText: function (u) { return fetchText(u, ctrl && ctrl.signal); },
+              fetchBuffer: function (u, o) { return fetchBuffer(u, o, ctrl && ctrl.signal); },
+              sink: sink,
+              isCancelled: isCancelled,
+              segmentCache: cache || undefined
+            }, progress);
+          });
+        });
       }
       // raw
       return fetchToSink(task.url, sink, function (loadedNow, totalNow) {
@@ -580,7 +612,8 @@
             setTimeout(function () { try { sink.remove(); } catch (e) {} }, 600000);
             return {
               ok: true, filename: dr.filename || filename, skipped: (out && out.skipped) || 0,
-              fileSize: fileSize, via: dr.via || 'picked-dir', buildMode: finalBuildMode
+              fileSize: fileSize, via: dr.via || 'picked-dir', buildMode: finalBuildMode,
+              resumed: (out && out.resumed) || 0
             };
           }
           var blobUrl = URL.createObjectURL(file);
@@ -600,7 +633,10 @@
               sink.remove();
             }, 600000);
             if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
-            return { ok: true, filename: filename, skipped: (out && out.skipped) || 0, fileSize: fileSize, via: sr.via, buildMode: finalBuildMode };
+            return {
+              ok: true, filename: filename, skipped: (out && out.skipped) || 0, fileSize: fileSize,
+              via: sr.via, buildMode: finalBuildMode, resumed: (out && out.resumed) || 0
+            };
           });
         });
       });
@@ -609,7 +645,8 @@
       post({
         action: 'queueDone', taskId: id, ok: true,
         filename: r.filename, skipped: r.skipped || 0,
-        fileSize: r.fileSize || 0, via: r.via || '', buildMode: r.buildMode || ''
+        fileSize: r.fileSize || 0, via: r.via || '', buildMode: r.buildMode || '',
+        resumed: r.resumed || 0
       });
     }).catch(function (err) {
       var saveCancelled = !!(err && err.saveCancelled);
