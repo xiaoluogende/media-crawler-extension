@@ -187,11 +187,22 @@ var dec = O.b64ToBytes('AAECAwQ=');
 assert.deepStrictEqual(Array.prototype.slice.call(dec), [0, 1, 2, 3, 4], 'b64ToBytes 要正确解码分块数据');
 assert.strictEqual(O.b64ToBytes('').length, 0, '空块解码为空');
 
+// ---------- 10. v2.16.1：扩展保存固定不弹另存为（saveAs:false） ----------
+// Chrome 在保存扩展生成的 blob 文件时，另存为窗口会「未响应」卡死（HLS/B站/抖音批量都复现），
+// 所以保存统一改为直接落到默认下载目录。
+var saveResp = await h.sendAsync({ action: 'queueSave', url: 'blob:chrome-extension://abc/1', filename: '批量视频.mp4' }, -1);
+assert.ok(saveResp && saveResp.ok, 'queueSave 应保存成功');
+var dlCalls = h.downloadsCalls();
+assert.ok(dlCalls.length >= 1, '应调用 chrome.downloads.download');
+assert.strictEqual(dlCalls[dlCalls.length - 1].saveAs, false,
+  '保存扩展生成的文件时不能弹另存为（saveAs 必须为 false，否则 Chrome 卡死）');
+
 console.log('所有断言通过 ✔');
 console.log('  队列任务完成 → 卡片已下载；保存被取消 → 待另存；另存成功 → 已下载');
 console.log('  移除待另存任务 → 卡片状态清掉');
 console.log('  页面内任务：onCreated/onChanged 观察保存结果，取消或 1.5 秒无下载 → 待另存');
 console.log('  扩展自己的保存不会误配给页面任务；迟到的完成可把待另存升级成已下载');
 console.log('  页面内任务成品分块转发 offscreen 保存，完成/取消/失败都更新卡片并通知内容脚本');
+console.log('  扩展保存固定 saveAs:false（不弹另存为窗口，避免 Chrome 卡死）');
 process.exit(0);
 })().catch(function (e) { console.error(e); process.exit(1); });

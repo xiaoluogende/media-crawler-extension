@@ -70,7 +70,7 @@
     var opts = {
       autoScan: autoScan.checked,
       enabledExts: enabledExts,
-      askSaveLocation: askSave.checked,
+      askSaveLocation: false,   // 已停用：扩展生成的文件直接保存到默认下载目录（另存为窗口会卡死）
       subdir: sub
     };
     chrome.storage.local.set({ options: opts }, function () {

@@ -1450,11 +1450,11 @@
     if (isLike) {
       if (likeBtn) likeBtn.classList.remove('hidden');
       if (authorBtn) authorBtn.classList.add('hidden');
-      if (desc) desc.textContent = '当前是「喜欢」列表页：一键收集并下载全部喜欢的视频（页面会自动滚动加载）。';
+      if (desc) desc.textContent = '当前是「喜欢」列表页：一键收集并下载全部喜欢的视频（页面会自动滚动加载）。文件直接保存到默认下载目录（不弹另存为）。';
     } else {
       if (likeBtn) likeBtn.classList.add('hidden');
       if (authorBtn) authorBtn.classList.remove('hidden');
-      if (desc) desc.textContent = '当前是博主主页：一键下载这位博主发布的所有视频。';
+      if (desc) desc.textContent = '当前是博主主页：一键下载这位博主发布的所有视频。文件直接保存到默认下载目录（不弹另存为）。';
     }
     renderBatchProgress();
   }

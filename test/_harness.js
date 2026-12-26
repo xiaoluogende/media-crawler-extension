@@ -5,7 +5,7 @@
 var path = require('path');
 
 function boot() {
-  var captured = { onCompleted: null, onMessage: null, sent: [], tabSent: [], onCreated: null, onChanged: [] };
+  var captured = { onCompleted: null, onMessage: null, sent: [], tabSent: [], onCreated: null, onChanged: [], downloads: [] };
 
   // background.js pulls in its site adapters the MV3 way; Node has no
   // importScripts, so route it to a require of the same file.
@@ -40,7 +40,8 @@ function boot() {
       sendMessage: function (tabId, m) { captured.tabSent.push({ tabId: tabId, msg: m }); return Promise.resolve(); }
     },
     downloads: {
-      download: function (o, cb) { if (cb) cb(1); },
+      download: function (o, cb) { captured.downloads.push(o); if (cb) cb(1); },
+      search: function (q, cb) { cb([{ id: 1, state: 'complete', fileSize: 1024, totalBytes: 1024 }]); },
       onCreated: { addListener: function (fn) { captured.onCreated = fn; } },
       onChanged: { addListener: function (fn) { captured.onChanged.push(fn); } }
     },
@@ -120,6 +121,8 @@ function boot() {
     offscreen: function () { return captured.offscreen; },
     // 模拟 chrome.downloads 事件（页面内任务的保存监视用）
     downloadsCreated: function (item) { if (captured.onCreated) captured.onCreated(item); },
+    // chrome.downloads.download 收到的参数（断言 saveAs 等）
+    downloadsCalls: function () { return captured.downloads; },
     downloadsChanged: function (delta) { captured.onChanged.forEach(function (fn) { fn(delta); }); },
     byUrl: function (url, tabId) {
       return api.media(tabId).filter(function (m) { return m.url === url; })[0];

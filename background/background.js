@@ -1422,16 +1422,16 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     return;
   }
   if (msg.action === 'queueSave') {
-    // 保存方式跟随设置页：askSaveLocation=true 时每次弹另存为窗口让用户选位置。
-    // 等到下载真正完成（或用户在另存为窗口点取消）才回应 —— 完成才 ok，
-    // 取消要回 cancelled，让 offscreen 把任务转成「待另存」（OPFS 成品留着）。
+    // 固定不弹「另存为」窗口（saveAs:false）：Chrome 在保存扩展生成的 blob 文件时，
+    // 另存为窗口会出现「未响应」卡死（HLS / B站 / 抖音批量都复现过）。文件直接保存到
+    // 默认下载目录（可用设置页的「子文件夹」，或改 Chrome 默认下载目录到目标盘）。
+    // 等下载真正完成才回应 —— 完成才 ok，被中断回 cancelled（任务转「待另存」）。
     chrome.storage.local.get('options', function (data) {
-      var o = (data && data.options) || {};
       chrome.downloads.download({
         url: msg.url,
         filename: msg.filename || '',
         conflictAction: 'uniquify',
-        saveAs: !!o.askSaveLocation
+        saveAs: false
       }, function (downloadId) {
         if (chrome.runtime.lastError || downloadId === undefined || downloadId < 0) {
           sendResponse({

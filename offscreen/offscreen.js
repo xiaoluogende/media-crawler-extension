@@ -315,8 +315,9 @@
   // 保存统一交给后台的 chrome.downloads（SW 有完整的 downloads API）：
   //   - 离屏文档没有可见窗口，之前在 offscreen 里点 <a download> 触发的下载
   //     在「另存为」窗口里会卡住（实测 131MB 的 HLS 成品弹窗后无法响应）；
-  //   - 后台调 chrome.downloads.download 会走正常的浏览器下载 / 另存为窗口，
-  //     并且能等到真正落盘（或用户取消）再回结果。
+  //   - 后台调 chrome.downloads.download 且固定 saveAs:false（不弹另存为 ——
+  //     Chrome 保存扩展生成的 blob 时另存为窗口会「未响应」卡死），直接落到
+  //     默认下载目录，并等真正落盘再回结果。
   // blob URL 是同源的（chrome-extension://<id>），后台可以直接用。
   function saveBlobUrl(blobUrl, filename, saveOpts) {
     saveOpts = saveOpts || {};
