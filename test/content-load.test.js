@@ -253,6 +253,12 @@ function loadBundle(domOpts, pageUrl) {
       msgHandlers.forEach(function (fn) { fn({ action: 'scan' }, null, resolve); });
     });
   };
+  // 往内容脚本发任意 popup 消息（如 collectUserList / batchDownload），resolve 成 sendResponse 结果
+  sandbox._send = function (msg) {
+    return new Promise(function (resolve) {
+      msgHandlers.forEach(function (fn) { fn(msg, null, resolve); });
+    });
+  };
   return sandbox;
 }
 
@@ -823,6 +829,35 @@ return jxScanP.then(function (jxScan) {
   try { rp.__mcReport('job-1', 50, '继续'); } catch (e) { threw = !!(e && e.cancelled); }
   assert.strictEqual(threw, true, '取消后 report 要抛 cancelled 错误（中止抓取/合并）');
 }).then(function () {
+  // ---------- 29. v2.16.0：抖音批量下载（喜欢列表 / 博主作品） ----------
+  // 列表收集：喜欢页 DOM 滚动抓取（阿抖同款选择器），重复链接与非视频链接去掉。
+  var dm = loadBundle({ title: '抖音' }, 'https://www.douyin.com/user/self?showTab=like');
+  var dmLinks = [
+    makeEl('a', { href: '/video/7700000000000008001', title: '视频一' }),
+    makeEl('a', { href: 'https://www.douyin.com/note/7700000000000008002', title: '图文二' }),
+    makeEl('a', { href: '/video/7700000000000008001?x=1', title: '重复的那条' }),
+    makeEl('a', { href: '/user/abc', title: '不是视频' })
+  ];
+  dm.document.querySelectorAll = function (sel) {
+    if (String(sel).indexOf('scroll-list') !== -1) return dmLinks;
+    return [];
+  };
+  dm.document.querySelector = function () { return null; };
+  var collectP = dm._send({ action: 'collectUserList', kind: 'like' });
+  return dm._send({ action: 'batchDownload', batchId: 'b0', kind: 'like', items: [] }).then(function (emptyRes) {
+    assert.strictEqual(emptyRes.ok, false, '空列表不能启动批量下载');
+    return dm._send({ action: 'stopBatch' });
+  }).then(function (stopRes) {
+    assert.strictEqual(stopRes.ok, false, '没有批量任务时停止应返回失败');
+    return collectP;
+  }).then(function (r) {
+    assert.strictEqual(r.ok, true, 'collectUserList 应返回 ok');
+    assert.strictEqual(r.total, 2, '只收 /video/ 与 /note/，重复与非视频链接去掉');
+    assert.strictEqual(r.items[0].id, '7700000000000008001');
+    assert.strictEqual(r.items[0].title, '视频一', '标题取链接 title');
+    assert.strictEqual(r.items[1].type, 'note', '图文标 note');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  整串内容脚本加载期不抛（抛了后面全不执行，只剩一个孤帧）');
   console.log('  推荐流换片靠 DOM 上的当前视频 id（currentSrc 在抖音上是空的，不能用）');
@@ -840,6 +875,7 @@ return jxScanP.then(function (jxScan) {
   console.log('  推荐流（地址栏恒定）靠 DOM 上的当前视频 id 发现换片');
   console.log('  页面内任务成品分块交给扩展保存（不再页面 <a download> 大 blob）');
   console.log('  页面内任务进度同时发 jobProgress 与 queueProgress（队列展示/取消）');
+  console.log('  抖音批量下载：DOM 列表收集去重（/video/ 与 /note/），空列表/无任务校验');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

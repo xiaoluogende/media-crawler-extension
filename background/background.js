@@ -1247,6 +1247,9 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       // 页面内任务（B站/抖音）：执行在内容脚本里，后台只维护队列条目 ——
       // 弹窗「下载队列」区和页面浮层 HUD 复用同一套展示（进度/大小/速度/取消/完成）。
       // 不占 dlRunning、不进 offscreen pumpQueue。
+      if (!qtask.tabId && sender && sender.tab && sender.tab.id !== undefined) {
+        qtask.tabId = sender.tab.id;
+      }
       for (var pe = dlQueue.length - 1; pe >= 0; pe--) {
         if (dlQueue[pe].id === qtask.id) dlQueue.splice(pe, 1);
       }

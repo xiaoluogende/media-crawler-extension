@@ -34,6 +34,21 @@
       <div id="gp-label" class="gp-label">准备中…</div>
     </div>
 
+    <!-- 抖音批量下载：我喜欢的视频 / 博主所有视频（参考阿抖） -->
+    <section id="batch-section" class="section hidden">
+      <h2 class="section-title">抖音批量下载</h2>
+      <div id="batch-desc" class="batch-desc"></div>
+      <div class="batch-actions">
+        <button id="btn-batch-like" class="btn btn-accent btn-sm hidden">一键下载我喜欢的视频</button>
+        <button id="btn-batch-author" class="btn btn-accent btn-sm hidden">一键下载博主所有视频</button>
+        <button id="btn-batch-stop" class="btn btn-sm btn-outline hidden">停止</button>
+      </div>
+      <div id="batch-progress" class="batch-progress hidden">
+        <div id="batch-progress-bar" class="queue-bar"><div id="batch-progress-fill" class="queue-fill" style="width:0%"></div></div>
+        <div id="batch-progress-text" class="batch-progress-text"></div>
+      </div>
+    </section>
+
     <!-- 下载队列：任务在后台跑，关掉页面也不影响 -->
     <section id="queue-section" class="section hidden">
       <h2 class="section-title">下载队列<span id="queue-count" class="section-count"></span>

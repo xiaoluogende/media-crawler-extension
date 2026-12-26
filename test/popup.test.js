@@ -165,6 +165,9 @@ function boot(opts) {
               context: opts.context || { noteId: '', awemeId: '', since: 0 } });
             return;
           }
+          if (msg.action === 'collectUserList') { cb && cb({ ok: true, items: opts.collectItems || [] }); return; }
+          if (msg.action === 'batchDownload') { cb && cb({ ok: true, total: (opts.collectItems || []).length }); return; }
+          if (msg.action === 'stopBatch') { cb && cb({ ok: true }); return; }
           cb && cb({});
         }
       },
@@ -685,6 +688,60 @@ settle().then(function () {
     assert.strictEqual(job15.msg.awemeId, JX_ID15, '按 hover 卡片的 awemeId 取详情');
   });
 }).then(function () {
+  // ---------- 16. v2.16.0：喜欢页显示「一键下载我喜欢的视频」 ----------
+  var app16 = boot({
+    pageUrl: 'https://www.douyin.com/user/self?showTab=like',
+    collectItems: [
+      { id: '7700000000000009001', title: '喜欢的视频一' },
+      { id: '7700000000000009002', title: '喜欢的视频二' }
+    ]
+  });
+  return settle().then(function () {
+    assert.ok(!app16.doc.getElementById('batch-section').classList.contains('hidden'), '喜欢页应显示批量下载面板');
+    assert.ok(!app16.doc.getElementById('btn-batch-like').classList.contains('hidden'), '显示「一键下载我喜欢的视频」');
+    assert.ok(app16.doc.getElementById('btn-batch-author').classList.contains('hidden'), '喜欢页不显示博主按钮');
+    app16.doc.getElementById('btn-batch-like')._listeners.click();
+    return settle().then(function () {
+      var col = app16.tabSent.filter(function (x) { return x.msg && x.msg.action === 'collectUserList'; }).pop();
+      assert.ok(col, '点击后应先收集喜欢列表');
+      assert.strictEqual(col.msg.kind, 'like', '按喜欢列表收集');
+      var bd = app16.tabSent.filter(function (x) { return x.msg && x.msg.action === 'batchDownload'; }).pop();
+      assert.ok(bd, '收集到列表后应启动批量下载');
+      assert.strictEqual(bd.msg.items.length, 2, '把收集到的条目传给批量下载');
+      assert.strictEqual(bd.msg.kind, 'like');
+      assert.ok(/^batch-/.test(bd.msg.batchId), '生成批次 id');
+      var txt = app16.doc.getElementById('batch-progress-text').textContent;
+      assert.ok(/已完成 0 \/ 2/.test(txt), '面板显示批量进度：' + txt);
+      assert.ok(!app16.doc.getElementById('btn-batch-stop').classList.contains('hidden'), '下载中显示停止按钮');
+    });
+  });
+}).then(function () {
+  // ---------- 17. v2.16.0：博主主页显示「一键下载博主所有视频」（带 sec_uid） ----------
+  var app17 = boot({
+    pageUrl: 'https://www.douyin.com/user/MS4wLjABAAAA_test_secuid',
+    collectItems: [{ id: '7700000000000009101', title: '博主作品一' }]
+  });
+  return settle().then(function () {
+    assert.ok(!app17.doc.getElementById('batch-section').classList.contains('hidden'), '博主主页显示批量面板');
+    assert.ok(!app17.doc.getElementById('btn-batch-author').classList.contains('hidden'), '显示「一键下载博主所有视频」');
+    assert.ok(app17.doc.getElementById('btn-batch-like').classList.contains('hidden'), '博主主页不显示喜欢按钮');
+    app17.doc.getElementById('btn-batch-author')._listeners.click();
+    return settle().then(function () {
+      var col = app17.tabSent.filter(function (x) { return x.msg && x.msg.action === 'collectUserList'; }).pop();
+      assert.ok(col, '点击后收集博主作品列表');
+      assert.strictEqual(col.msg.kind, 'post', '按博主作品收集');
+      assert.strictEqual(col.msg.secUid, 'MS4wLjABAAAA_test_secuid', '带 sec_uid 给页面接口用');
+      var bd = app17.tabSent.filter(function (x) { return x.msg && x.msg.action === 'batchDownload'; }).pop();
+      assert.ok(bd && bd.msg.items.length === 1, '收集后启动批量下载');
+    });
+  });
+}).then(function () {
+  // ---------- 18. v2.16.0：非抖音页面不显示批量面板 ----------
+  var app18 = boot({ pageUrl: 'https://example.com/watch?v=1' });
+  return settle().then(function () {
+    assert.ok(app18.doc.getElementById('batch-section').classList.contains('hidden'), '非抖音页面隐藏批量面板');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');
@@ -694,6 +751,7 @@ settle().then(function () {
   console.log('  没有映射时只信 feed 条目，不掺按时间猜的');
   console.log('  抖音 feed 的完整文件不被"有独立音频轨"否定，走单文件下载');
   console.log('  抖音下载走 detail 接口任务（按 awemeId 现取标题+可用地址）');
+  console.log('  喜欢页/博主主页显示批量下载面板，点击先收集列表再逐条入队（batchDownload）');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

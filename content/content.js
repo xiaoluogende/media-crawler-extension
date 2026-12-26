@@ -1899,6 +1899,17 @@
       return;
     }
 
+    if (d.__MC_TYPE__ === 'MC_POST_LIST') {
+      var pl = pending[d.requestId];
+      if (pl && pl.type === 'postList') {
+        if (pl.timer) clearTimeout(pl.timer);
+        delete pending[d.requestId];
+        if (d.ok) pl.resolve(d.data);
+        else pl.reject(new Error(d.error || '作品列表接口失败'));
+      }
+      return;
+    }
+
     if (d.__MC_TYPE__ === 'MC_DETAIL_RESULT') {
       var pd = pending[d.requestId];
       if (pd && pd.type === 'detail') {
@@ -1988,6 +1999,220 @@
 
   window.__mcReport = report;
   window.__mcCancelJob = function (id) { cancelledJobs[id] = true; };
+
+  // ---------- 抖音批量下载（参考「阿抖」：我喜欢的视频 / 博主所有视频） ----------
+  //
+  // 列表来源：
+  //   - 博主主页：MAIN world 调 /aweme/v1/web/aweme/post/ 分页拉全（has_more + max_cursor），
+  //     接口不可用时退回 DOM 滚动抓取；
+  //   - 喜欢页（/user/...?showTab=like）：页面 DOM 滚动抓取（阿抖在 /user/ 页就是这么做的）。
+  // 下载：逐条复用详情接口链路（jobDyDetail：标题与可用地址同源），每条一个队列条目，
+  // 队列 / 页面浮层里能看到每条进度，可单独取消；「停止」取消当前条并停止后续。
+  function fetchPostPage(secUid, cursor, count) {
+    var id = ++reqSeq;
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        if (pending[id]) { delete pending[id]; reject(new Error('作品列表接口无响应')); }
+      }, 20000);
+      pending[id] = { resolve: resolve, reject: reject, type: 'postList', timer: timer };
+      window.postMessage({
+        __MC_TYPE__: 'MC_POST_LIST', requestId: id,
+        secUid: String(secUid || ''), cursor: cursor || 0, count: count || 20
+      }, '*');
+    });
+  }
+
+  function dyListTitle(t) {
+    return String(t || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  }
+
+  // DOM 滚动抓取：用户页（作品 / 喜欢）的卡片网格。
+  // 阿抖的选择器：[data-e2e="scroll-list"] > li > div > a（href 里 /video/<id> 或 /note/<id>）
+  function collectDomUserList() {
+    return new Promise(function (resolve) {
+      var seen = {};
+      var items = [];
+      function scan() {
+        var links = [];
+        try {
+          links = document.querySelectorAll('[data-e2e="scroll-list"] a[href*="/video/"], [data-e2e="scroll-list"] a[href*="/note/"]');
+          if (!links || !links.length) {
+            links = document.querySelectorAll('[data-e2e="scroll-list"] > li > div > a');
+          }
+          if (!links || !links.length) {
+            links = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
+          }
+        } catch (e) { links = []; }
+        for (var i = 0; i < links.length; i++) {
+          var el = links[i];
+          var href = (el && el.getAttribute && el.getAttribute('href')) || (el && el.href) || '';
+          var m = String(href).match(/\/(video|note)\/(\d{15,25})/);
+          if (!m || seen[m[2]]) continue;
+          seen[m[2]] = 1;
+          var title = '';
+          try {
+            var card = (el.closest && el.closest('li')) || el.parentElement || el;
+            title = dyListTitle(
+              (card && card.getAttribute && card.getAttribute('title')) ||
+              (el.getAttribute && (el.getAttribute('title') || el.getAttribute('aria-label'))) ||
+              (card && card.textContent) || ''
+            );
+          } catch (e) {}
+          items.push({ id: m[2], title: title, type: m[1] === 'note' ? 'note' : 'video' });
+        }
+        return items.length;
+      }
+      function scrollBottom() {
+        try {
+          var list = document.querySelector('[data-e2e="scroll-list"]');
+          var last = list && list.lastElementChild;
+          if (last && last.scrollIntoView) last.scrollIntoView({ block: 'end' });
+          else {
+            var de = document.documentElement || document.body;
+            window.scrollTo(0, (de && de.scrollHeight) || 0);
+          }
+        } catch (e) {}
+      }
+      scan();
+      var stable = 0, rounds = 0;
+      function step() {
+        if (rounds >= 80 || items.length >= 1500) { resolve(items); return; }
+        var before = items.length;
+        scrollBottom();
+        setTimeout(function () {
+          scan();
+          rounds++;
+          if (items.length > before) stable = 0; else stable++;
+          if (stable >= 3) { resolve(items); return; }
+          step();
+        }, 900);
+      }
+      step();
+    });
+  }
+
+  // 博主作品：接口分页（最多 100 页 / 2000 条），失败或为空时退回 DOM 抓取
+  function collectPostList(secUid) {
+    var items = [], seen = {}, cursor = 0, pages = 0;
+    function step() {
+      return fetchPostPage(secUid, cursor, 20).then(function (data) {
+        if (!data || (data.status_code && data.status_code !== 0)) {
+          throw new Error((data && (data.status_msg || data.status_code)) || '作品列表接口返回异常');
+        }
+        var list = data.aweme_list || [];
+        for (var i = 0; i < list.length; i++) {
+          var a = list[i] || {};
+          var id = String(a.aweme_id || '');
+          if (!id || seen[id]) continue;
+          seen[id] = 1;
+          items.push({
+            id: id,
+            title: dyListTitle(a.desc || a.preview_title || ''),
+            type: (a.images && a.images.length) ? 'note' : 'video'
+          });
+        }
+        pages++;
+        if (data.has_more && list.length && pages < 100 && items.length < 2000) {
+          cursor = data.max_cursor || data.cursor || 0;
+          return new Promise(function (r) { setTimeout(r, 800); }).then(step);
+        }
+        return items;
+      });
+    }
+    return step().catch(function () {
+      return collectDomUserList();
+    });
+  }
+
+  function collectUserList(kind, secUid) {
+    if (kind === 'post' && secUid) {
+      return collectPostList(secUid).then(function (list) {
+        if (list && list.length) return list;
+        return collectDomUserList();
+      });
+    }
+    return collectDomUserList();
+  }
+  window.__mcCollectDomUserList = collectDomUserList;
+
+  // ---- 批量下载执行：逐条复用 dyDetail（每条一个队列条目，可单独取消） ----
+  var batchRun = null;
+
+  function batchFinish() {
+    if (!batchRun) return;
+    var b = batchRun;
+    batchRun = null;
+    chrome.runtime.sendMessage({
+      action: 'batchDone', batchId: b.batchId, kind: b.kind,
+      total: b.total, done: b.done, failed: b.failed
+    }).catch(function () {});
+  }
+
+  function runBatch(batchId, items, kind) {
+    if (batchRun && batchRun.active) {
+      return { ok: false, error: '已有批量下载在进行中，请等它结束或先停止' };
+    }
+    batchRun = {
+      active: true, batchId: batchId, kind: kind || 'batch',
+      items: items, index: 0, done: 0, failed: 0, total: items.length, currentJobId: ''
+    };
+    function next() {
+      if (!batchRun || !batchRun.active) { batchFinish(); return; }
+      if (batchRun.index >= batchRun.items.length) { batchFinish(); return; }
+      var idx = batchRun.index++;
+      var it = batchRun.items[idx] || {};
+      var jobId = batchId + '-' + idx;
+      var base = dySafeName(it.title) || ('douyin-' + it.id);
+      var job = { id: jobId, awemeId: it.id, base: base, title: it.title || base };
+      batchRun.currentJobId = jobId;
+      chrome.runtime.sendMessage({
+        action: 'queueEnqueue',
+        task: {
+          id: jobId, page: true, batchId: batchId, batchTotal: items.length, batchIndex: idx,
+          kind: 'dyDetail', title: it.title || ('视频 ' + (idx + 1)), url: '',
+          base: base, filename: base + '.mp4', tabId: 0
+        }
+      }).catch(function () {});
+      runningJobs[jobId] = job;
+      var p;
+      try { p = jobDyDetail(job); } catch (e) { p = Promise.reject(e); }
+      p.then(function (result) {
+        delete runningJobs[jobId];
+        delete cancelledJobs[jobId];
+        delete jobMeters[jobId];
+        var ok = !!(result && result.ok);
+        if (ok) batchRun.done++; else batchRun.failed++;
+        chrome.runtime.sendMessage({
+          action: 'queueDone', taskId: jobId, ok: ok,
+          cancelled: !!(result && result.cancelled),
+          error: (result && result.error) || '',
+          filename: (result && result.filename) || ''
+        }).catch(function () {});
+        next();
+      }).catch(function (e) {
+        delete runningJobs[jobId];
+        delete cancelledJobs[jobId];
+        delete jobMeters[jobId];
+        batchRun.failed++;
+        chrome.runtime.sendMessage({
+          action: 'queueDone', taskId: jobId, ok: false,
+          cancelled: !!(e && e.cancelled),
+          error: (e && e.message) || '下载失败'
+        }).catch(function () {});
+        next();
+      });
+    }
+    next();
+    return { ok: true, total: items.length };
+  }
+
+  function stopBatch() {
+    if (!batchRun || !batchRun.active) return { ok: false, error: '没有正在进行的批量下载' };
+    batchRun.active = false;
+    var cur = batchRun.currentJobId;
+    if (cur) cancelledJobs[cur] = true;
+    return { ok: true };
+  }
 
   // ---------- Download jobs ----------
   var runningJobs = {};
@@ -2653,6 +2878,26 @@
           sendResponse({ media: [], playing: [], error: e.message });
         });
       return true;
+    }
+
+    // ---------- 抖音批量下载（参考「阿抖」：我喜欢的视频 / 博主所有视频） ----------
+    if (msg.action === 'collectUserList') {
+      collectUserList(msg.kind, msg.secUid).then(function (items) {
+        sendResponse({ ok: true, items: items || [], total: (items || []).length });
+      }, function (e) {
+        sendResponse({ ok: false, error: (e && e.message) || '收集失败' });
+      });
+      return true;
+    }
+    if (msg.action === 'batchDownload') {
+      var bItems = msg.items || [];
+      if (!bItems.length) { sendResponse({ ok: false, error: '列表为空' }); return; }
+      sendResponse(runBatch(msg.batchId, bItems, msg.kind));
+      return;
+    }
+    if (msg.action === 'stopBatch') {
+      sendResponse(stopBatch());
+      return;
     }
 
     if (msg.action === 'job') {

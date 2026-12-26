@@ -747,6 +747,22 @@ body::after {
 }
 .queue-err { color: #fca5a5; }
 
+/* 抖音批量下载面板（喜欢列表 / 博主主页） */
+.batch-desc {
+  font-size: 12px;
+  color: var(--ink-dim);
+  line-height: 1.5;
+  margin-bottom: 8px;
+}
+.batch-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.batch-progress { margin-top: 8px; }
+.batch-progress-text {
+  font-size: 12px;
+  color: var(--ink-dim);
+  margin-top: 4px;
+  line-height: 1.5;
+}
+
 /* 减少动态效果偏好：关掉所有装饰动画，功能不受影响 */
 @media (prefers-reduced-motion: reduce) {
   body::before,

@@ -647,6 +647,23 @@
     });
   }
 
+  // 抖音博主作品列表接口（参考「阿抖」的批量下载）：按 sec_uid 分页拉全部作品。
+  // 同源、带 cookie（页面 MAIN world 里发）。喜欢列表走页面 DOM 滚动抓取（阿抖同款）。
+  function fetchPostList(requestId, secUid, cursor, count) {
+    var url = 'https://www.douyin.com/aweme/v1/web/aweme/post/?aid=6383' +
+      '&sec_user_id=' + encodeURIComponent(String(secUid || '')) +
+      '&max_cursor=' + encodeURIComponent(String(cursor || 0)) +
+      '&count=' + encodeURIComponent(String(count || 20));
+    fetch(url, { credentials: 'include' }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      post({ __MC_TYPE__: 'MC_POST_LIST', requestId: requestId, ok: true, data: data });
+    }).catch(function (e) {
+      post({ __MC_TYPE__: 'MC_POST_LIST', requestId: requestId, ok: false, error: String(e && e.message || e) });
+    });
+  }
+
   window.addEventListener('message', function (event) {
     if (event.source !== window || !event.data) return;
     var d = event.data;
@@ -667,6 +684,9 @@
         break;
       case 'MC_DETAIL':
         fetchDetail(d.requestId, d.awemeId);
+        break;
+      case 'MC_POST_LIST':
+        fetchPostList(d.requestId, d.secUid, d.cursor, d.count);
         break;
       case 'MC_SAVE':
         saveBytes(d.requestId, d.filename, d.buffer, d.mime);

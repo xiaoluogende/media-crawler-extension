@@ -38,6 +38,7 @@
   // ================= Init =================
   function init() {
     bindQueueUi();
+    bindBatchUi();
     chrome.runtime.sendMessage({ action: 'queueList' }, function (resp) {
       if (resp && resp.queue) { queueTasks = resp.queue; renderQueue(); }
     });
@@ -49,6 +50,7 @@
       if (!tabs || tabs.length === 0) { showStatus('error', '无法获取当前标签页'); return; }
       currentTabId = tabs[0].id;
       currentTabUrl = tabs[0].url || '';
+      updateBatchPanel();
       if (isRestrictedUrl(currentTabUrl)) {
         showStatus('warn', '当前页面（' + getHost(currentTabUrl) + '）不支持媒体扫描');
         setEmpty('该页面类型无法扫描，请在普通网页（视频/音频页面）打开本插件。');
@@ -74,6 +76,11 @@
       if (msg.action === 'queueUpdate' && msg.queue) {
         queueTasks = msg.queue;
         renderQueue();
+        renderBatchProgress();
+      }
+      if (msg.action === 'batchDone') {
+        batchState.active = false;
+        renderBatchProgress();
       }
     });
   }
@@ -1408,6 +1415,137 @@
         chrome.runtime.sendMessage({ action: 'queueClearDone' }, function () {});
       });
     }
+  }
+
+  // ================= 抖音批量下载（我喜欢的视频 / 博主所有视频） =================
+  // 参考「阿抖」的做法：
+  //   - 喜欢页（/user/...?showTab=like）：页面 DOM 滚动抓取全部卡片（阿抖同款选择器）；
+  //   - 博主主页（/user/<sec_uid>）：内容脚本在页面 MAIN world 调 /aweme/v1/web/aweme/post/
+  //     分页拉全（失败退回 DOM 滚动抓取）；
+  //   - 下载逐条复用详情接口链路（dyDetail：标题与可用地址同源），每条一个队列条目
+  //     （可单独取消），批量进度显示在面板里，停止按钮可中止整批。
+  var batchState = { active: false, batchId: '', kind: '', total: 0 };
+
+  function douyinUserPageInfo(url) {
+    try {
+      var u = new URL(url);
+      if (!/(?:^|\.)douyin\.com$/i.test(u.hostname)) return null;
+      var m = u.pathname.match(/^\/user\/([^/]+)/);
+      if (!m) return null;
+      var tab = u.searchParams.get('showTab') || '';
+      return { secUid: m[1] === 'self' ? '' : m[1], tab: tab };
+    } catch (e) { return null; }
+  }
+
+  function updateBatchPanel() {
+    var sec = document.getElementById('batch-section');
+    if (!sec) return;
+    var info = douyinUserPageInfo(currentTabUrl);
+    if (!info) { sec.classList.add('hidden'); return; }
+    sec.classList.remove('hidden');
+    var isLike = info.tab === 'like' || info.tab === 'liked';
+    var likeBtn = document.getElementById('btn-batch-like');
+    var authorBtn = document.getElementById('btn-batch-author');
+    var desc = document.getElementById('batch-desc');
+    if (isLike) {
+      if (likeBtn) likeBtn.classList.remove('hidden');
+      if (authorBtn) authorBtn.classList.add('hidden');
+      if (desc) desc.textContent = '当前是「喜欢」列表页：一键收集并下载全部喜欢的视频（页面会自动滚动加载）。';
+    } else {
+      if (likeBtn) likeBtn.classList.add('hidden');
+      if (authorBtn) authorBtn.classList.remove('hidden');
+      if (desc) desc.textContent = '当前是博主主页：一键下载这位博主发布的所有视频。';
+    }
+    renderBatchProgress();
+  }
+
+  function renderBatchProgress(text) {
+    var box = document.getElementById('batch-progress');
+    if (!box) return;
+    var bid = batchState.batchId;
+    if (!bid) {
+      for (var i = queueTasks.length - 1; i >= 0; i--) {
+        if (queueTasks[i] && queueTasks[i].batchId) { bid = queueTasks[i].batchId; break; }
+      }
+    }
+    var tasks = bid ? queueTasks.filter(function (t) { return t && t.batchId === bid; }) : [];
+    var total = batchState.total || 0;
+    tasks.forEach(function (t) { if (t.batchTotal > total) total = t.batchTotal; });
+    if (!total) { box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+    var done = tasks.filter(function (t) { return t.status === 'done'; }).length;
+    var failed = tasks.filter(function (t) { return t.status === 'failed' || t.status === 'cancelled'; }).length;
+    var running = tasks.filter(function (t) { return t.status === 'running' || t.status === 'queued'; }).length;
+    var active = batchState.active || running > 0;
+    var pct = Math.min(100, Math.round(((done + failed) / total) * 100));
+    var fill = document.getElementById('batch-progress-fill');
+    if (fill) fill.style.width = pct + '%';
+    var stopBtn = document.getElementById('btn-batch-stop');
+    if (stopBtn) {
+      if (active) stopBtn.classList.remove('hidden');
+      else stopBtn.classList.add('hidden');
+    }
+    var label = document.getElementById('batch-progress-text');
+    if (label) {
+      label.textContent = text || (active
+        ? '批量下载中：已完成 ' + done + ' / ' + total + (failed ? '（失败 ' + failed + '）' : '')
+        : '批量下载完成：成功 ' + done + ' / ' + total + (failed ? '，失败 ' + failed : ''));
+    }
+  }
+
+  function startBatchCollect(kind) {
+    if (batchState.active) return;
+    var info = douyinUserPageInfo(currentTabUrl);
+    if (!info) return;
+    var likeBtn = document.getElementById('btn-batch-like');
+    var authorBtn = document.getElementById('btn-batch-author');
+    if (likeBtn) likeBtn.disabled = true;
+    if (authorBtn) authorBtn.disabled = true;
+    showStatus('info', kind === 'like'
+      ? '正在收集喜欢的视频列表（页面会自动滚动加载，请保持弹窗打开）…'
+      : '正在收集博主作品列表（请保持弹窗打开）…');
+    chrome.tabs.sendMessage(currentTabId, {
+      action: 'collectUserList', kind: kind, secUid: info.secUid || ''
+    }, function (resp) {
+      if (likeBtn) likeBtn.disabled = false;
+      if (authorBtn) authorBtn.disabled = false;
+      if (chrome.runtime.lastError || !resp || !resp.ok) {
+        showStatus('error', '收集失败：' + ((resp && resp.error) || '无法连接页面，请刷新后重试'));
+        return;
+      }
+      var items = resp.items || [];
+      if (!items.length) {
+        showStatus('warn', '没有找到可下载的视频（请确认列表已加载，或页面是否改版）');
+        return;
+      }
+      var batchId = 'batch-' + Date.now();
+      batchState = { active: true, batchId: batchId, kind: kind, total: items.length };
+      showStatus('info', '找到 ' + items.length + ' 条视频，开始批量下载…');
+      renderBatchProgress('批量下载中：已完成 0 / ' + items.length);
+      chrome.tabs.sendMessage(currentTabId, {
+        action: 'batchDownload', batchId: batchId, kind: kind, items: items
+      }, function (r) {
+        if (chrome.runtime.lastError || !r || !r.ok) {
+          batchState.active = false;
+          showStatus('error', (r && r.error) || '批量下载启动失败');
+          renderBatchProgress();
+        }
+      });
+    });
+  }
+
+  function bindBatchUi() {
+    var likeBtn = document.getElementById('btn-batch-like');
+    if (likeBtn) likeBtn.addEventListener('click', function () { startBatchCollect('like'); });
+    var authorBtn = document.getElementById('btn-batch-author');
+    if (authorBtn) authorBtn.addEventListener('click', function () { startBatchCollect('post'); });
+    var stopBtn = document.getElementById('btn-batch-stop');
+    if (stopBtn) stopBtn.addEventListener('click', function () {
+      chrome.tabs.sendMessage(currentTabId, { action: 'stopBatch' }, function () {
+        batchState.active = false;
+        renderBatchProgress('已停止批量下载');
+      });
+    });
   }
 
   function startJob(jobId, payload, cardEl) {
