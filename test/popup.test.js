@@ -173,7 +173,7 @@ function boot(opts) {
       },
       scripting: { executeScript: function (o, cb) { cb && cb(); } },
       storage: {
-        local: { get: function (k, cb) { cb({}); } },
+        local: { get: function (k, cb) { cb(opts.storage || {}); } },
         onChanged: { addListener: function () {} }
       }
     }
@@ -800,6 +800,32 @@ settle().then(function () {
     });
   });
 }).then(function () {
+  // ---------- 20. v2.16.4：遍历深度记录显示 / 到此为止 / 从头遍历 ----------
+  var app20 = boot({
+    pageUrl: 'https://www.douyin.com/user/MS4wLjABAAAA_depth',
+    storage: { mcCollectDepth: { 'post:MS4wLjABAAAA_depth': { depth: 18, rows: 3, mode: 'api' } } },
+    collectItems: [{ id: '7700000000000020100', title: '视频', type: 'video' }]
+  });
+  return settle().then(function () {
+    var depthBox = app20.doc.getElementById('batch-depth');
+    assert.ok(!depthBox.classList.contains('hidden'), '有记录时显示上次遍历深度');
+    var depthTxt = app20.doc.getElementById('batch-depth-text').textContent;
+    assert.ok(/第 3 行（18 个）/.test(depthTxt), '显示上次遍历到第几行（一行 6 个）：' + depthTxt);
+    // 点「到此为止」→ 给内容脚本发 stopCollect
+    app20.doc.getElementById('btn-batch-stop-collect')._listeners.click();
+    assert.ok(app20.tabSent.some(function (x) { return x.msg && x.msg.action === 'stopCollect'; }),
+      '「到此为止」要通知内容脚本停止遍历');
+    // 点「从头遍历」→ collectUserList 带 fromStart:true，收集完开始批量下载
+    app20.doc.getElementById('btn-batch-reset')._listeners.click();
+    return settle().then(function () {
+      var col = app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'collectUserList'; }).pop();
+      assert.ok(col, '从头遍历要重新收集列表');
+      assert.strictEqual(col.msg.fromStart, true, 'fromStart:true（忽略记录，从第一行开始）');
+      var bd = app20.tabSent.filter(function (x) { return x.msg && x.msg.action === 'batchDownload'; }).pop();
+      assert.ok(bd && bd.msg.items.length === 1, '从头遍历收集后开始批量下载');
+    });
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');
@@ -811,6 +837,7 @@ settle().then(function () {
   console.log('  抖音下载走 detail 接口任务（按 awemeId 现取标题+可用地址）');
   console.log('  喜欢页/博主主页显示批量下载面板，点击先收集列表再逐条入队（batchDownload）');
   console.log('  批量下载默认跳过图文（BGM 不再被误下），勾选「包含图文」才带上图文打包 zip');
+  console.log('  批量面板显示上次遍历深度（行/个数），支持「到此为止」与「从头遍历」');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

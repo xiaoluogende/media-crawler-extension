@@ -2026,12 +2026,82 @@
     return String(t || '').replace(/\s+/g, ' ').trim().slice(0, 100);
   }
 
+  // ---------- 批量遍历进度（到此为止 / 继续遍历） ----------
+  // 网页版一行 6 个视频：深度按「已遍历的卡片数」记录，展示为行数 = ceil(N/6)。
+  // 记录存在 chrome.storage.local 的 mcCollectDepth[pageKey]；下次一键下载时从记录
+  // 深度继续遍历（跳过已遍历过的前 N 个），如此往复。
+  var collectRun = null;
+  var stopCollectPending = false;
+
+  function collectKey(kind, secUid) {
+    return (kind === 'post' ? 'post:' : 'like:') + (secUid || 'self');
+  }
+  function rowOf(n) { return Math.ceil((Number(n) || 0) / 6); }
+
+  function readCollectDepths() {
+    return new Promise(function (resolve) {
+      try {
+        if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+          resolve({}); return;
+        }
+        chrome.storage.local.get('mcCollectDepth', function (d) {
+          resolve((d && d.mcCollectDepth) || {});
+        });
+      } catch (e) { resolve({}); }
+    });
+  }
+
+  function writeCollectDepth(key, rec) {
+    return readCollectDepths().then(function (all) {
+      if (rec) all[key] = rec; else delete all[key];
+      return new Promise(function (resolve) {
+        try {
+          if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) { resolve(); return; }
+          chrome.storage.local.set({ mcCollectDepth: all }, function () { resolve(); });
+        } catch (e) { resolve(); }
+      });
+    });
+  }
+
+  function collectProgressMsg(kind, key, loaded, collected) {
+    try {
+      chrome.runtime.sendMessage({
+        action: 'collectProgress', kind: kind, key: key,
+        loaded: loaded, collected: collected, rows: rowOf(loaded)
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
   // DOM 滚动抓取：用户页（作品 / 喜欢）的卡片网格。
   // 阿抖的选择器：[data-e2e="scroll-list"] > li > div > a（href 里 /video/<id> 或 /note/<id>）
-  function collectDomUserList() {
+  // resumeDepth：上次已遍历的卡片数（本次只返回它后面的新卡片）；stopCollect 可中途停止。
+  function collectDomUserList(kind, key, resumeDepth) {
+    resumeDepth = Math.max(0, Number(resumeDepth) || 0);
     return new Promise(function (resolve) {
       var seen = {};
-      var items = [];
+      var ids = [];
+      var cards = {};
+      var finished = false;
+      var run = {
+        stopped: false,
+        finish: function () { finish(true); }
+      };
+      collectRun = run;
+      function finish(stopped) {
+        if (finished) return;
+        finished = true;
+        if (collectRun === run) collectRun = null;
+        var total = Math.max(resumeDepth, ids.length);
+        var newItems = [];
+        for (var i = resumeDepth; i < ids.length; i++) newItems.push(cards[ids[i]]);
+        var rec = { depth: total, rows: rowOf(total), mode: 'dom', updatedAt: Date.now() };
+        writeCollectDepth(key, rec);
+        collectProgressMsg(kind, key, total, newItems.length);
+        resolve({
+          items: newItems, depth: total, rows: rowOf(total),
+          stopped: !!stopped, atEnd: newItems.length === 0 && !stopped
+        });
+      }
       function scan() {
         var links = [];
         try {
@@ -2049,6 +2119,7 @@
           var m = String(href).match(/\/(video|note)\/(\d{15,25})/);
           if (!m || seen[m[2]]) continue;
           seen[m[2]] = 1;
+          ids.push(m[2]);
           var title = '';
           try {
             var card = (el.closest && el.closest('li')) || el.parentElement || el;
@@ -2058,9 +2129,9 @@
               (card && card.textContent) || ''
             );
           } catch (e) {}
-          items.push({ id: m[2], title: title, type: m[1] === 'note' ? 'note' : 'video' });
+          cards[m[2]] = { id: m[2], title: title, type: m[1] === 'note' ? 'note' : 'video' };
         }
-        return items.length;
+        return ids.length;
       }
       function scrollBottom() {
         try {
@@ -2074,16 +2145,23 @@
         } catch (e) {}
       }
       scan();
+      if (stopCollectPending) { stopCollectPending = false; finish(true); return; }
+      collectProgressMsg(kind, key, Math.max(resumeDepth, ids.length), Math.max(0, ids.length - resumeDepth));
       var stable = 0, rounds = 0;
       function step() {
-        if (rounds >= 80 || items.length >= 1500) { resolve(items); return; }
-        var before = items.length;
+        if (finished) return;
+        if (run.stopped || stopCollectPending) { stopCollectPending = false; finish(true); return; }
+        if (rounds >= 120 || ids.length >= 2000) { finish(false); return; }
+        var before = ids.length;
         scrollBottom();
         setTimeout(function () {
+          if (finished) return;
+          if (run.stopped || stopCollectPending) { stopCollectPending = false; finish(true); return; }
           scan();
           rounds++;
-          if (items.length > before) stable = 0; else stable++;
-          if (stable >= 3) { resolve(items); return; }
+          collectProgressMsg(kind, key, Math.max(resumeDepth, ids.length), Math.max(0, ids.length - resumeDepth));
+          if (ids.length > before) stable = 0; else stable++;
+          if (stable >= 3) { finish(false); return; }
           step();
         }, 900);
       }
@@ -2091,10 +2169,29 @@
     });
   }
 
-  // 博主作品：接口分页（最多 100 页 / 2000 条），失败或为空时退回 DOM 抓取
-  function collectPostList(secUid) {
-    var items = [], seen = {}, cursor = 0, pages = 0;
+  // 博主作品：接口分页（最多 100 页 / 2000 条），支持停止 / 记录深度（cursor）继续；
+  // 接口失败或为空时退回 DOM 抓取
+  function collectPostList(secUid, key, resume) {
+    var useResume = !!(resume && resume.mode === 'api');
+    var resumeDepth = useResume ? (Number(resume.depth) || 0) : 0;
+    var items = [], seen = {}, pages = 0;
+    var cursor = useResume ? (Number(resume.cursor) || 0) : 0;
+    var finished = false;
+    var run = { stopped: false, finish: function () { run.stopped = true; } };
+    collectRun = run;
+    function done(stopped, atEnd) {
+      if (finished) return null;
+      finished = true;
+      if (collectRun === run) collectRun = null;
+      var total = resumeDepth + items.length;
+      var rec = { depth: total, rows: rowOf(total), cursor: cursor, mode: 'api', updatedAt: Date.now() };
+      writeCollectDepth(key, rec);
+      collectProgressMsg('post', key, total, items.length);
+      return { items: items, depth: total, rows: rowOf(total), stopped: !!stopped, atEnd: !!atEnd };
+    }
     function step() {
+      if (stopCollectPending) { stopCollectPending = false; run.stopped = true; }
+      if (run.stopped) return Promise.resolve(done(true, false));
       return fetchPostPage(secUid, cursor, 20).then(function (data) {
         if (!data || (data.status_code && data.status_code !== 0)) {
           throw new Error((data && (data.status_msg || data.status_code)) || '作品列表接口返回异常');
@@ -2112,26 +2209,39 @@
           });
         }
         pages++;
+        var nextCursor = data.max_cursor || data.cursor || 0;
+        if (run.stopped) { cursor = nextCursor; return done(true, false); }
         if (data.has_more && list.length && pages < 100 && items.length < 2000) {
-          cursor = data.max_cursor || data.cursor || 0;
+          cursor = nextCursor;
           return new Promise(function (r) { setTimeout(r, 800); }).then(step);
         }
-        return items;
+        cursor = nextCursor;
+        return done(false, items.length === 0);
       });
     }
     return step().catch(function () {
-      return collectDomUserList();
+      if (collectRun === run) collectRun = null;
+      if (finished) {
+        return { items: items, depth: resumeDepth + items.length, rows: rowOf(resumeDepth + items.length), stopped: !!run.stopped, atEnd: false };
+      }
+      return collectDomUserList('post', key, 0);
     });
   }
 
-  function collectUserList(kind, secUid) {
-    if (kind === 'post' && secUid) {
-      return collectPostList(secUid).then(function (list) {
-        if (list && list.length) return list;
-        return collectDomUserList();
-      });
-    }
-    return collectDomUserList();
+  function collectUserList(kind, secUid, opts) {
+    opts = opts || {};
+    var key = collectKey(kind, secUid);
+    return readCollectDepths().then(function (all) {
+      var rec = opts.fromStart ? null : (all[key] || null);
+      if (kind === 'post' && secUid) {
+        return collectPostList(secUid, key, rec).then(function (r) {
+          if (r && (r.stopped || r.items.length || r.atEnd)) return r;
+          // 接口没拉到内容（不是到底）→ 退回 DOM 滚动抓取
+          return collectDomUserList('post', key, (rec && rec.mode === 'dom') ? (rec.depth || 0) : 0);
+        });
+      }
+      return collectDomUserList(kind, key, (rec && rec.mode === 'dom') ? (rec.depth || 0) : 0);
+    });
   }
   window.__mcCollectDomUserList = collectDomUserList;
 
@@ -2933,11 +3043,26 @@
 
     // ---------- 抖音批量下载（参考「阿抖」：我喜欢的视频 / 博主所有视频） ----------
     if (msg.action === 'collectUserList') {
-      collectUserList(msg.kind, msg.secUid).then(function (items) {
-        sendResponse({ ok: true, items: items || [], total: (items || []).length });
+      collectUserList(msg.kind, msg.secUid, { fromStart: !!msg.fromStart }).then(function (r) {
+        sendResponse({
+          ok: true, items: (r && r.items) || [], total: ((r && r.items) || []).length,
+          depth: (r && r.depth) || 0, rows: (r && r.rows) || 0,
+          stopped: !!(r && r.stopped), atEnd: !!(r && r.atEnd)
+        });
       }, function (e) {
         sendResponse({ ok: false, error: (e && e.message) || '收集失败' });
       });
+      return true;
+    }
+    if (msg.action === 'stopCollect') {
+      // 「到此为止」：停止遍历（DOM 滚动 / 接口分页），用当前已遍历到的结果
+      if (collectRun && collectRun.finish) collectRun.finish();
+      else stopCollectPending = true;
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'resetCollectDepth') {
+      writeCollectDepth(msg.key || '', null).then(function () { sendResponse({ ok: true }); });
       return true;
     }
     if (msg.action === 'batchDownload') {

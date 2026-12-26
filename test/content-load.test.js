@@ -149,6 +149,7 @@ function loadBundle(domOpts, pageUrl) {
   var pageInfos = [];      // content.js 主动报上来的页面上下文
   var pageSaveMsgs = [];   // 页面内任务成品保存的分块消息（pageSaveBegin/Chunk/End）
   var allMsgs = [];        // content.js 发给后台的所有消息（jobProgress / queueProgress …）
+  var storageData = {};    // chrome.storage.local 的内存桩（遍历深度记录）
   var msgHandlers = [];    // content.js 注册的 popup 消息处理器
   var sandbox = {
     // 静音：__mcPageName() 会往控制台打表，测试自己的输出要保持干净
@@ -173,6 +174,12 @@ function loadBundle(domOpts, pageUrl) {
     atob: function (str) { return Buffer.from(String(str), 'base64').toString('binary'); },
     fetch: function () { return Promise.reject(new Error('no network in smoke test')); },
     chrome: {
+      storage: {
+        local: {
+          get: function (k, cb) { cb({ mcCollectDepth: storageData.mcCollectDepth }); },
+          set: function (obj, cb) { if (obj && obj.mcCollectDepth) storageData.mcCollectDepth = obj.mcCollectDepth; if (cb) cb(); }
+        }
+      },
       runtime: {
         lastError: null,
         sendMessage: function (m) {
@@ -890,6 +897,51 @@ return jxScanP.then(function (jxScan) {
     assert.strictEqual(r.skippedNotes, 1, '报告跳过的图文数量');
   });
 }).then(function () {
+  // ---------- 31. v2.16.4：遍历「到此为止」+ 记录深度 + 继续遍历 ----------
+  // 喜欢页 DOM 一行 6 个：记录已遍历的卡片数（行数 = ceil(N/6)）；停止后下次从记录继续。
+  var ds = loadBundle({ title: '抖音' }, 'https://www.douyin.com/user/self?showTab=like');
+  var dLinks = [
+    makeEl('a', { href: '/video/7700000000000020001', title: '视频一' }),
+    makeEl('a', { href: '/video/7700000000000020002', title: '视频二' }),
+    makeEl('a', { href: '/note/7700000000000020003', title: '图文三' })
+  ];
+  ds.document.querySelectorAll = function (sel) {
+    if (String(sel).indexOf('scroll-list') !== -1) return dLinks;
+    return [];
+  };
+  ds.document.querySelector = function () { return null; };
+  // 第一轮：开始遍历后立刻「到此为止」→ 用当前已遍历到的卡片，记录深度 3（第 1 行）
+  var firstP = ds._send({ action: 'collectUserList', kind: 'like' });
+  var stopP = ds._send({ action: 'stopCollect' });
+  return stopP.then(function () { return firstP; }).then(function (r1) {
+    assert.strictEqual(r1.ok, true, '停止遍历也要返回已收集的结果');
+    assert.strictEqual(r1.stopped, true, '标记为用户主动停止');
+    assert.strictEqual(r1.items.length, 3, '本次遍历到 3 个（2 视频 + 1 图文）');
+    assert.strictEqual(r1.depth, 3, '记录遍历深度 = 3 个');
+    assert.strictEqual(r1.rows, 1, '网页版一行 6 个 → 第 1 行');
+    // 第二轮：页面加载了更多（新增 1 个）→ 从记录深度 3 继续，只返回新增的那条
+    dLinks.push(makeEl('a', { href: '/video/7700000000000020004', title: '视频四' }));
+    var secondP = ds._send({ action: 'collectUserList', kind: 'like' });
+    return ds._send({ action: 'stopCollect' }).then(function () { return secondP; });
+  }).then(function (r2) {
+    assert.strictEqual(r2.items.length, 1, '从记录深度继续：只返回新增的 1 个，不重复前面的');
+    assert.strictEqual(r2.items[0].id, '7700000000000020004', '新增的是第 4 个视频');
+    assert.strictEqual(r2.depth, 4, '深度更新为 4 个');
+    // 「从头遍历」：忽略记录，从第 1 个重新遍历
+    var thirdP = ds._send({ action: 'collectUserList', kind: 'like', fromStart: true });
+    return ds._send({ action: 'stopCollect' }).then(function () { return thirdP; });
+  }).then(function (r3) {
+    assert.strictEqual(r3.items.length, 4, '从头遍历返回全部 4 个');
+    dLinks.push(makeEl('a', { href: '/video/7700000000000020005', title: '视频五' }));
+    dLinks.push(makeEl('a', { href: '/video/7700000000000020006', title: '视频六' }));
+    dLinks.push(makeEl('a', { href: '/video/7700000000000020007', title: '视频七' }));
+    var fourthP = ds._send({ action: 'collectUserList', kind: 'like', fromStart: true });
+    return ds._send({ action: 'stopCollect' }).then(function () { return fourthP; });
+  }).then(function (r4) {
+    assert.strictEqual(r4.depth, 7, '7 个视频');
+    assert.strictEqual(r4.rows, 2, '一行 6 个 → 7 个是第 2 行');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  整串内容脚本加载期不抛（抛了后面全不执行，只剩一个孤帧）');
   console.log('  推荐流换片靠 DOM 上的当前视频 id（currentSrc 在抖音上是空的，不能用）');
@@ -909,6 +961,7 @@ return jxScanP.then(function (jxScan) {
   console.log('  页面内任务进度同时发 jobProgress 与 queueProgress（队列展示/取消）');
   console.log('  抖音批量下载：DOM 列表收集去重（/video/ 与 /note/），空列表/无任务校验');
   console.log('  图文笔记识别（images 非空），批量默认跳过图文、报告跳过数量');
+  console.log('  遍历「到此为止」记录深度（一行 6 个算行数），下次从记录继续，可从头遍历');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

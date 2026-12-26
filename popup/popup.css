@@ -779,6 +779,16 @@ body::after {
   margin-bottom: 8px;
 }
 .batch-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.batch-depth {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--ink-dim);
+  line-height: 1.5;
+}
+.batch-depth .btn { flex: none; margin-left: auto; }
 .batch-notes-opt {
   display: inline-flex;
   align-items: center;

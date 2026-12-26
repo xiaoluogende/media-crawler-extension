@@ -79,9 +79,20 @@
         renderQueue();
         renderBatchProgress();
       }
+      if (msg.action === 'collectProgress' && batchState.collecting) {
+        var cLoaded = msg.loaded || 0;
+        var cRows = msg.rows || Math.ceil(cLoaded / 6);
+        var cCol = msg.collected || 0;
+        renderBatchProgress('正在遍历：已加载 ' + cLoaded + ' 个（第 ' + cRows + ' 行），本次新增 ' + cCol +
+          ' 个… 点「到此为止」停止并下载当前结果');
+        var cFill = document.getElementById('batch-progress-fill');
+        if (cFill) cFill.style.width = Math.min(95, Math.max(8, cRows * 3)) + '%';
+      }
       if (msg.action === 'batchDone') {
         batchState.active = false;
+        batchState.collecting = false;
         renderBatchProgress();
+        updateBatchPanel();
       }
     });
   }
@@ -1477,7 +1488,7 @@
   //     分页拉全（失败退回 DOM 滚动抓取）；
   //   - 下载逐条复用详情接口链路（dyDetail：标题与可用地址同源），每条一个队列条目
   //     （可单独取消），批量进度显示在面板里，停止按钮可中止整批。
-  var batchState = { active: false, batchId: '', kind: '', total: 0 };
+  var batchState = { active: false, collecting: false, batchId: '', kind: '', total: 0, skippedNotes: 0 };
 
   function douyinUserPageInfo(url) {
     try {
@@ -1488,6 +1499,16 @@
       var tab = u.searchParams.get('showTab') || '';
       return { secUid: m[1] === 'self' ? '' : m[1], tab: tab };
     } catch (e) { return null; }
+  }
+
+  function currentBatchKind() {
+    var info = douyinUserPageInfo(currentTabUrl);
+    if (!info) return '';
+    return (info.tab === 'like' || info.tab === 'liked') ? 'like' : 'post';
+  }
+
+  function collectKeyOf(kind, secUid) {
+    return (kind === 'post' ? 'post:' : 'like:') + (secUid || 'self');
   }
 
   function updateBatchPanel() {
@@ -1509,12 +1530,32 @@
       if (authorBtn) authorBtn.classList.remove('hidden');
       if (desc) desc.textContent = '当前是博主主页：一键下载这位博主发布的所有视频。默认跳过图文笔记，勾选「包含图文」会把图片打包成 zip。';
     }
+    // 遍历深度记录：上次遍历到第几行（网页版一行 6 个），再点一键下载从记录处继续
+    var key = collectKeyOf(isLike ? 'like' : 'post', info.secUid || '');
+    try {
+      chrome.storage.local.get('mcCollectDepth', function (d) {
+        var rec = (d && d.mcCollectDepth && d.mcCollectDepth[key]) || null;
+        var box = document.getElementById('batch-depth');
+        var txt = document.getElementById('batch-depth-text');
+        if (!box) return;
+        if (rec && rec.depth && !batchState.active && !batchState.collecting) {
+          box.classList.remove('hidden');
+          if (txt) {
+            txt.textContent = '上次遍历到第 ' + (rec.rows || Math.ceil(rec.depth / 6)) + ' 行（' +
+              rec.depth + ' 个），再点一键下载会从这里继续';
+          }
+        } else {
+          box.classList.add('hidden');
+        }
+      });
+    } catch (e) {}
     renderBatchProgress();
   }
 
   function renderBatchProgress(text) {
     var box = document.getElementById('batch-progress');
     if (!box) return;
+    var collecting = !!batchState.collecting;
     var bid = batchState.batchId;
     if (!bid) {
       for (var i = queueTasks.length - 1; i >= 0; i--) {
@@ -1524,32 +1565,39 @@
     var tasks = bid ? queueTasks.filter(function (t) { return t && t.batchId === bid; }) : [];
     var total = batchState.total || 0;
     tasks.forEach(function (t) { if (t.batchTotal > total) total = t.batchTotal; });
-    if (!total) { box.classList.add('hidden'); return; }
+    if (!collecting && !total) { box.classList.add('hidden'); return; }
     box.classList.remove('hidden');
     var done = tasks.filter(function (t) { return t.status === 'done'; }).length;
     var failed = tasks.filter(function (t) { return t.status === 'failed' || t.status === 'cancelled'; }).length;
     var running = tasks.filter(function (t) { return t.status === 'running' || t.status === 'queued'; }).length;
     var active = batchState.active || running > 0;
-    var pct = Math.min(100, Math.round(((done + failed) / total) * 100));
+    var pct = total ? Math.min(100, Math.round(((done + failed) / total) * 100)) : 0;
     var fill = document.getElementById('batch-progress-fill');
-    if (fill) fill.style.width = pct + '%';
+    if (fill && !text) fill.style.width = pct + '%';
     var stopBtn = document.getElementById('btn-batch-stop');
     if (stopBtn) {
-      if (active) stopBtn.classList.remove('hidden');
+      if (active && !collecting) stopBtn.classList.remove('hidden');
       else stopBtn.classList.add('hidden');
+    }
+    var stopColBtn = document.getElementById('btn-batch-stop-collect');
+    if (stopColBtn) {
+      if (collecting) stopColBtn.classList.remove('hidden');
+      else stopColBtn.classList.add('hidden');
     }
     var label = document.getElementById('batch-progress-text');
     var skipped = batchState.skippedNotes || 0;
     var skipTxt = skipped ? '（跳过 ' + skipped + ' 条图文）' : '';
     if (label) {
-      label.textContent = text || (active
-        ? '批量下载中：已完成 ' + done + ' / ' + total + (failed ? '（失败 ' + failed + '）' : '') + skipTxt
-        : '批量下载完成：成功 ' + done + ' / ' + total + (failed ? '，失败 ' + failed : '') + skipTxt);
+      label.textContent = text || (collecting
+        ? '正在遍历列表…（页面会自动滚动加载，点「到此为止」停止并用当前结果下载）'
+        : (active
+          ? '批量下载中：已完成 ' + done + ' / ' + total + (failed ? '（失败 ' + failed + '）' : '') + skipTxt
+          : '批量下载完成：成功 ' + done + ' / ' + total + (failed ? '，失败 ' + failed : '') + skipTxt));
     }
   }
 
-  function startBatchCollect(kind) {
-    if (batchState.active) return;
+  function startBatchCollect(kind, fromStart) {
+    if (batchState.active || batchState.collecting) return;
     var info = douyinUserPageInfo(currentTabUrl);
     if (!info) return;
     var includeNotes = false;
@@ -1559,21 +1607,42 @@
     var authorBtn = document.getElementById('btn-batch-author');
     if (likeBtn) likeBtn.disabled = true;
     if (authorBtn) authorBtn.disabled = true;
-    showStatus('info', kind === 'like'
-      ? '正在收集喜欢的视频列表（页面会自动滚动加载，请保持弹窗打开）…'
-      : '正在收集博主作品列表（请保持弹窗打开）…');
+    batchState.collecting = true;
+    batchState.active = true;
+    batchState.batchId = '';
+    batchState.total = 0;
+    batchState.skippedNotes = 0;
+    var depthBox = document.getElementById('batch-depth');
+    if (depthBox) depthBox.classList.add('hidden');
+    renderBatchProgress('正在遍历列表…（页面会自动滚动加载，点「到此为止」停止并用当前结果下载）');
+    showStatus('info', (fromStart ? '从头遍历' : '正在遍历') + (kind === 'like' ? '喜欢的视频列表' : '博主作品列表') +
+      '（页面会自动滚动加载，点「到此为止」可停止）…');
     chrome.tabs.sendMessage(currentTabId, {
-      action: 'collectUserList', kind: kind, secUid: info.secUid || ''
+      action: 'collectUserList', kind: kind, secUid: info.secUid || '', fromStart: !!fromStart
     }, function (resp) {
+      batchState.collecting = false;
       if (likeBtn) likeBtn.disabled = false;
       if (authorBtn) authorBtn.disabled = false;
       if (chrome.runtime.lastError || !resp || !resp.ok) {
+        batchState.active = false;
+        renderBatchProgress();
+        updateBatchPanel();
         showStatus('error', '收集失败：' + ((resp && resp.error) || '无法连接页面，请刷新后重试'));
         return;
       }
       var items = resp.items || [];
+      var depthRows = resp.rows || Math.ceil((resp.depth || 0) / 6);
       if (!items.length) {
-        showStatus('warn', '没有找到可下载的视频（请确认列表已加载，或页面是否改版）');
+        batchState.active = false;
+        renderBatchProgress();
+        updateBatchPanel();
+        if (resp.atEnd) {
+          showStatus('warn', '已遍历完（上次到第 ' + depthRows + ' 行，共 ' + (resp.depth || 0) + ' 个），没有新的视频 —— 点「从头遍历」可重新开始');
+        } else if (resp.stopped) {
+          showStatus('warn', '已停止遍历：本次没有新的视频（上次已遍历到第 ' + depthRows + ' 行）');
+        } else {
+          showStatus('warn', '没有找到可下载的视频（请确认列表已加载，或页面是否改版）');
+        }
         return;
       }
       // 默认跳过图文笔记（detail.video 里是 BGM，不是内容画面）；勾选「包含图文」
@@ -1587,14 +1656,20 @@
         });
         items = todo;
         if (!items.length) {
+          batchState.active = false;
+          renderBatchProgress();
+          updateBatchPanel();
           showStatus('warn', '列表里全是图文笔记（' + skipped + ' 条），已跳过 —— 勾选「包含图文」可把图片打包下载');
           return;
         }
       }
       var batchId = 'batch-' + Date.now();
-      batchState = { active: true, batchId: batchId, kind: kind, total: items.length, skippedNotes: skipped };
-      showStatus('info', '找到 ' + items.length + ' 条' + (includeNotes ? '（含图文，图片将打包 zip）' : '') +
-        (skipped ? '（跳过 ' + skipped + ' 条图文）' : '') + '，开始批量下载…');
+      batchState = { active: true, collecting: false, batchId: batchId, kind: kind, total: items.length, skippedNotes: skipped };
+      var rangeTxt = resp.stopped
+        ? '已停止遍历（到第 ' + depthRows + ' 行，共 ' + (resp.depth || 0) + ' 个），'
+        : '';
+      showStatus('info', rangeTxt + '本次下载 ' + items.length + ' 条' + (includeNotes ? '（含图文，图片将打包 zip）' : '') +
+        (skipped ? '（跳过 ' + skipped + ' 条图文）' : '') + '…');
       renderBatchProgress('批量下载中：已完成 0 / ' + items.length + (skipped ? '（跳过 ' + skipped + ' 条图文）' : ''));
       chrome.tabs.sendMessage(currentTabId, {
         action: 'batchDownload', batchId: batchId, kind: kind, items: items, includeNotes: includeNotes
@@ -1603,6 +1678,7 @@
           batchState.active = false;
           showStatus('error', (r && r.error) || '批量下载启动失败');
           renderBatchProgress();
+          updateBatchPanel();
         }
       });
     });
@@ -1613,11 +1689,26 @@
     if (likeBtn) likeBtn.addEventListener('click', function () { startBatchCollect('like'); });
     var authorBtn = document.getElementById('btn-batch-author');
     if (authorBtn) authorBtn.addEventListener('click', function () { startBatchCollect('post'); });
+    // 「到此为止」：停止遍历，用当前已遍历到的结果下载
+    var stopColBtn = document.getElementById('btn-batch-stop-collect');
+    if (stopColBtn) stopColBtn.addEventListener('click', function () {
+      chrome.tabs.sendMessage(currentTabId, { action: 'stopCollect' }, function () {
+        showStatus('info', '正在停止遍历，用当前已遍历到的结果开始下载…');
+      });
+    });
+    // 「从头遍历」：忽略记录的深度，从第一行重新遍历
+    var resetBtn = document.getElementById('btn-batch-reset');
+    if (resetBtn) resetBtn.addEventListener('click', function () {
+      var kind = currentBatchKind();
+      if (!kind) return;
+      startBatchCollect(kind, true);
+    });
     var stopBtn = document.getElementById('btn-batch-stop');
     if (stopBtn) stopBtn.addEventListener('click', function () {
       chrome.tabs.sendMessage(currentTabId, { action: 'stopBatch' }, function () {
         batchState.active = false;
         renderBatchProgress('已停止批量下载');
+        updateBatchPanel();
       });
     });
   }

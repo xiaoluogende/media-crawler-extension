@@ -46,9 +46,14 @@
     <section id="batch-section" class="section hidden">
       <h2 class="section-title">抖音批量下载</h2>
       <div id="batch-desc" class="batch-desc"></div>
+      <div id="batch-depth" class="batch-depth hidden">
+        <span id="batch-depth-text"></span>
+        <button id="btn-batch-reset" class="btn btn-sm btn-outline">从头遍历</button>
+      </div>
       <div class="batch-actions">
         <button id="btn-batch-like" class="btn btn-accent btn-sm hidden">一键下载我喜欢的视频</button>
         <button id="btn-batch-author" class="btn btn-accent btn-sm hidden">一键下载博主所有视频</button>
+        <button id="btn-batch-stop-collect" class="btn btn-sm btn-outline hidden">到此为止</button>
         <button id="btn-batch-stop" class="btn btn-sm btn-outline hidden">停止</button>
       </div>
       <label class="batch-notes-opt" title="默认跳过图文笔记（以前会误下成 BGM）；勾选后把图文里的图片打包成 zip 下载">
