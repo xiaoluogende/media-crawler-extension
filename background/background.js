@@ -15,6 +15,38 @@ importScripts('/content/aweme.js');
 
 // --- State ---
 const mediaStore = {}; // tabId -> { url: item }
+
+// 单个 tab 的记录条数上限。
+//
+// 为什么需要它：`mediaStore` 每 2 秒整体写一次 `chrome.storage.session`，而 session 区
+// 有配额（QUOTA_BYTES = 10MB，Chrome 102+）。记录随刷视频增长（见 currentTokenOf 上方
+// 「记录本身不能删」那段：预加载的条目删了切换时面板就永远填不上），但也不能无限涨 ——
+// 超配额后 `storage.session.set` 会 reject，而当前代码是 `.catch(function () {})`
+// 静默吞掉，表现就是「SW 被回收后整个面板空了，且没有任何报错」。
+//
+// 淘汰策略：只删**最久没有网络活动**的（timestamp 最小）。正在播的、预加载的、最近
+// 切换到的都还在活跃窗口里，不会被碰到；被删掉的是早就刷过去、再也不会回看的那些。
+// 上限取得很宽（1500），正常浏览（几百条）根本碰不到 —— 这是防失控的兜底，不是日常裁剪。
+const MEDIA_STORE_MAX = 1500;
+// 入库序号：同一毫秒内来的几条 timestamp 完全相同（实测突发请求时 5 条里 4 条同值），
+// 只按 timestamp 排序的话先后是任意的 —— 可能把刚抓到的当"最旧"删掉。用自增序号兜住。
+var storeSeq = 0;
+
+function pruneMediaStore(tabId) {
+  var store = mediaStore[tabId];
+  if (!store) return 0;
+  var keys = Object.keys(store);
+  if (keys.length <= MEDIA_STORE_MAX) return 0;
+  // 最久未活跃的排前面；timestamp 相同就按入库序号（先来的更旧）
+  keys.sort(function (a, b) {
+    var ta = store[a].timestamp || 0, tb = store[b].timestamp || 0;
+    if (ta !== tb) return ta - tb;
+    return (store[a].seq || 0) - (store[b].seq || 0);
+  });
+  var drop = keys.length - MEDIA_STORE_MAX;
+  for (var i = 0; i < drop; i++) delete store[keys[i]];
+  return drop;
+}
 // tabId -> { since, title }
 //
 // 为什么不是 tabId -> 字符串：**标题是页面级的，而且是晚到的**。
@@ -297,6 +329,7 @@ function extAllowed(url) {
 
 // --- Session persistence (best effort; survives SW restarts) ---
 var storeDirty = false;
+var persistWarned = 0;   // 上次警告时间，避免每 2 秒刷一条日志
 function schedulePersist() {
   storeDirty = true;
 }
@@ -305,7 +338,19 @@ setInterval(function () {
   storeDirty = false;
   try {
     if (chrome.storage && chrome.storage.session) {
-      chrome.storage.session.set({ mediaStore: mediaStore }).catch(function () {});
+      chrome.storage.session.set({ mediaStore: mediaStore }).catch(function (err) {
+        // 写失败最常见的原因是超配额（session 区 QUOTA_BYTES = 10MB）。原来这里
+        // `.catch(function () {})` 全吞掉，超配额之后 SW 一被回收整个面板就空了，
+        // 而且**没有任何报错** —— 排查时完全看不出原因。
+        // 现在标记下次重试（否则这一批记录就永久丢了），并每分钟最多警告一次。
+        storeDirty = true;
+        var now = Date.now();
+        if (typeof console !== 'undefined' && console.warn && now - persistWarned > 60000) {
+          persistWarned = now;
+          console.warn('[MediaCrawler] mediaStore 写入 storage.session 失败（可能超配额）：' +
+            (err && err.message || err));
+        }
+      });
     }
   } catch (e) { /* storage.session unavailable */ }
 }, 2000);
@@ -615,6 +660,9 @@ function addMediaItem(tabId, item) {
     if (isNetworkOrigin(item.origin)) noteHit(item, Date.now());
     else { item.domSeen = Date.now(); item.hits = []; }
     mediaStore[tabId][item.url] = item;
+    item.seq = ++storeSeq;
+    // 只在**新增**条目时裁剪：更新已有条目不会让总数变大，没必要每次都排序。
+    pruneMediaStore(tabId);
     schedulePersist();
     return;
   }

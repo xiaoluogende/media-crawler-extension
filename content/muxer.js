@@ -1024,6 +1024,13 @@
 
   // Fragmented fallback: one moof per sample. Only used if the progressive
   // writer cannot run (no DataStream, or a source entry we cannot serialise).
+  //
+  // 代价是**每个样本一个 moof**，所以片段数 == 样本数。正常 fMP4 大约每 1~2 秒一个
+  // moof，这条路比它密 100 倍：实测 1 小时 HLS（30fps 视频 + 48kHz AAC）产出 276,752 个
+  // moof，每个固定 100 字节、无 sidx、moov 只有 1113 字节 —— 播放器打开时没有索引，
+  // 必须线性扫完全片才能建时间轴，表现为「一打开就卡死」，拖进度条更卡（2026-12-26 实测：
+  // 磁盘 5195MB/s 无压力，ffprobe 解析全片 21.4s 单核满载 → 瓶颈是 CPU 索引解析）。
+  // 所以这条路的规模必须有上限，见 fragmentedTooBig()。
   function buildFragmented(descs) {
     var out = MP4BoxRef.createFile();
     var maxMovieDur = 0;
@@ -1033,6 +1040,50 @@
     if (out.moov && out.moov.mvhd) out.moov.mvhd.duration = maxMovieDur;
     fixFragmentTimestamps(out);
     return out.getBuffer();
+  }
+
+  // 分片兜底的规模上限。两条来路（渐进式抛异常 / canWriteProgressiveWhy 非空）都必须过
+  // 这一关 —— 2026-12-26 之前只有前者检查了 200MB，后者任意大小都直接分片，
+  // 于是大文件静默产出几十万个 moof。
+  //
+  // 两个维度都要管：
+  //   - 字节数：整块 ArrayBuffer 分配本身就是内存风险（sink 模式也一样，buildFragmented
+  //     返回的是一整块 buffer，不写 sink）。
+  //   - 样本数：**真正的失败模式**。moof 数 == 样本数，1 小时 30fps + AAC 就有 27.6 万个，
+  //     哪怕只有 50MB 也会让播放器卡死。所以不能只看体积。
+  var MAX_FRAGMENTED_BYTES = 200 * 1024 * 1024;
+  var MAX_FRAGMENTED_SAMPLES = 30000;
+
+  function fragmentedScale(descs) {
+    var bytes = 0, samples = 0;
+    for (var i = 0; i < descs.length; i++) {
+      var d = descs[i];
+      if (!d) continue;
+      var ss = d.samples || [];
+      // 样本数按数组长度算（buildFragmented 就是照着 samples.length 逐个 addSample，
+      // 往多了估更安全）；字节数只累计真正带 data 的。
+      samples += ss.length;
+      for (var j = 0; j < ss.length; j++) {
+        var sm = ss[j];
+        if (!sm || !sm.data) continue;
+        bytes += sm.data.byteLength || 0;
+      }
+    }
+    return { bytes: bytes, samples: samples };
+  }
+
+  // 返回 null 表示可以走分片兜底；返回字符串表示必须报错（附原因）。
+  function fragmentedTooBig(descs) {
+    var s = fragmentedScale(descs);
+    if (s.bytes > MAX_FRAGMENTED_BYTES) {
+      return '视频过大（' + Math.round(s.bytes / 1048576) + 'MB / ' + s.samples + ' 个样本），' +
+        '无法在浏览器内合成';
+    }
+    if (s.samples > MAX_FRAGMENTED_SAMPLES) {
+      return '样本数过多（' + s.samples + ' 个），分片模式会产出 ' + s.samples +
+        ' 个 moof 导致播放器无法打开，无法在浏览器内合成';
+    }
+    return null;
   }
 
   // 把一整块成品按 4MB 写进 sink（只在走不了渐进式时的兜底）
@@ -1058,6 +1109,13 @@
     return '';
   }
 
+  // 分片兜底**本身**需要什么。no-datastream 是唯一真正可用的兜底场景：
+  //   - no-mp4box   → buildFragmented 也要 MP4BoxRef.createFile()，一样跑不了
+  //   - no-srcentry → addTrack() 要读 desc.srcEntry.boxes，没 srcEntry 直接 TypeError
+  // 2026-12-26 之前这两条都一头撞进 buildFragmented，报出来的是
+  // 「Cannot read properties of undefined (reading 'boxes')」这种没法看的 TypeError。
+  var FRAGMENTABLE_WHY = { 'no-datastream': 1 };
+
   function build(descs, onProgress, sink) {
     var why = canWriteProgressiveWhy(descs);
     if (!why) {
@@ -1071,15 +1129,10 @@
         if (e && e.cancelled) throw e;
         setBuildMode('progressive-failed: ' + (e && e.message || e));
         // 给了 sink 就不能静默退回 buildFragmented（那条路返回 ArrayBuffer、不写 sink
-        // → 0 字节文件）。小数据量把分片结果写进 sink 兜底；大数据量直接报错。
-        var totalBytes = 0;
-        for (var i = 0; i < descs.length; i++) {
-          var ss = descs[i].samples || [];
-          for (var j = 0; j < ss.length; j++) totalBytes += (ss[j].data && ss[j].data.byteLength) || 0;
-        }
-        if (totalBytes > 200 * 1024 * 1024) {
-          throw new Error('视频过大，无法在浏览器内合成（' + Math.round(totalBytes / 1048576) + 'MB）：' +
-            (e && e.message || e));
+        // → 0 字节文件）。规模超限直接报错，别产出一个播放器打不开的文件。
+        var tooBig = fragmentedTooBig(descs);
+        if (tooBig) {
+          throw new Error(tooBig + '：' + (e && e.message || e));
         }
         if (typeof console !== 'undefined' && console.warn) {
           console.warn('[MediaMuxer] 渐进式封装失败，退回分片模式：', e && e.message || e);
@@ -1088,6 +1141,17 @@
         if (sink) { writeBufferToSink(fb, sink); return fb.byteLength; }
         return fb;
       }
+    }
+    // 走不了渐进式 —— 先看分片兜底本身能不能用（见 FRAGMENTABLE_WHY）。
+    if (!FRAGMENTABLE_WHY[why]) {
+      setBuildMode('unbuildable(' + why + ')');
+      throw new Error('无法封装：' + why + '（渐进式与分片兜底都不可用）');
+    }
+    // 2026-12-26 之前这条路**没有**任何规模检查，大文件静默产出几十万个 moof。
+    var tooBig2 = fragmentedTooBig(descs);
+    if (tooBig2) {
+      setBuildMode('fragmented-blocked(' + why + ')');
+      throw new Error(tooBig2 + '（原因：' + why + '）');
     }
     setBuildMode('fragmented(' + why + ')');
     var fb2 = buildFragmented(descs);
@@ -1183,6 +1247,10 @@
       getDataStream: getDataStream,
       canWriteProgressive: canWriteProgressive,
       buildFragmented: buildFragmented,
+      fragmentedScale: fragmentedScale,
+      fragmentedTooBig: fragmentedTooBig,
+      MAX_FRAGMENTED_BYTES: MAX_FRAGMENTED_BYTES,
+      MAX_FRAGMENTED_SAMPLES: MAX_FRAGMENTED_SAMPLES,
       serializeEntry: serializeEntry
     }
   };
