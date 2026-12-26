@@ -39,6 +39,7 @@
   function init() {
     bindQueueUi();
     bindBatchUi();
+    initSaveDirBar();
     chrome.runtime.sendMessage({ action: 'queueList' }, function (resp) {
       if (resp && resp.queue) { queueTasks = resp.queue; renderQueue(); }
     });
@@ -1415,6 +1416,58 @@
         chrome.runtime.sendMessage({ action: 'queueClearDone' }, function () {});
       });
     }
+  }
+
+  // ================= 保存文件夹（File System Access） =================
+  // Chrome 的「另存为」窗口在保存扩展生成的 blob 文件时，切换盘符 / 展开文件夹会卡死。
+  // 参考「阿抖」：在这里选一次文件夹（showDirectoryPicker），句柄存进 IndexedDB；
+  // 之后所有下载（队列 / 页面内任务 / 批量）由 offscreen 直接写进这个文件夹，
+  // 完全不经过 Chrome 的另存为窗口。不选 / 权限失效时回退默认下载目录。
+  function initSaveDirBar() {
+    var bar = document.getElementById('save-dir-bar');
+    if (!bar) return;
+    if (typeof window.showDirectoryPicker !== 'function') return;   // 浏览器不支持则隐藏
+    if (typeof McDirStore === 'undefined') return;
+    bar.classList.remove('hidden');
+    var nameEl = document.getElementById('save-dir-name');
+    var pickBtn = document.getElementById('btn-pick-dir');
+    var resetBtn = document.getElementById('btn-reset-dir');
+    function showDir(dir) {
+      if (dir) {
+        if (nameEl) nameEl.textContent = dir.name || '已选文件夹';
+        if (resetBtn) resetBtn.classList.remove('hidden');
+      } else {
+        if (nameEl) nameEl.textContent = '默认下载目录';
+        if (resetBtn) resetBtn.classList.add('hidden');
+      }
+    }
+    McDirStore.get('saveDir').then(function (dir) {
+      showDir(dir);
+      // 浏览器重启后权限可能降回 prompt：给个提示让用户重新选一次
+      if (dir && typeof dir.queryPermission === 'function') {
+        Promise.resolve(dir.queryPermission({ mode: 'readwrite' })).then(function (perm) {
+          if (perm !== 'granted') showStatus('warn', '保存文件夹权限已失效，请点「选择文件夹」重新授权（或恢复默认）');
+        }).catch(function () {});
+      }
+    }).catch(function () {});
+    if (pickBtn) pickBtn.addEventListener('click', function () {
+      if (typeof window.showDirectoryPicker !== 'function') return;
+      window.showDirectoryPicker({ mode: 'readwrite', startIn: 'downloads' }).then(function (dir) {
+        return McDirStore.set('saveDir', dir).then(function () {
+          showDir(dir);
+          showStatus('ok', '保存位置已设为「' + (dir.name || '') + '」，下载的文件会直接保存到这里');
+        });
+      }).catch(function (e) {
+        if (e && e.name === 'AbortError') return;
+        showStatus('error', '选择文件夹失败：' + ((e && e.message) || e));
+      });
+    });
+    if (resetBtn) resetBtn.addEventListener('click', function () {
+      McDirStore.del('saveDir').then(function () {
+        showDir(null);
+        showStatus('ok', '已恢复为默认下载目录');
+      });
+    });
   }
 
   // ================= 抖音批量下载（我喜欢的视频 / 博主所有视频） =================

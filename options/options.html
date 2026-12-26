@@ -30,10 +30,9 @@
           <span>每次保存时弹出「另存为」窗口（已停用）</span>
         </label>
         <p class="hint mb">
-          扩展生成的文件（HLS 合并、B站 / 抖音完整视频、批量下载）改为<b>直接保存到默认下载目录</b>：
-          Chrome 的「另存为」窗口在保存这类文件时会「未响应」卡死，所以不再弹出。<br>
-          想保存到 F 盘：把 Chrome 的默认下载目录改成目标文件夹
-          （<a href="#" id="lnk-download-settings">打开 Chrome 下载设置</a> → 位置 → 更改），或者用下方「子文件夹」填相对路径（如 <code>buffer</code> / <code>抖音批量</code>）。
+          扩展生成的文件（HLS 合并、B站 / 抖音完整视频、批量下载）默认<b>直接保存到默认下载目录</b>（不弹「另存为」窗口，避免 Chrome 卡死）。<br>
+          想自己选文件夹：在扩展弹窗顶部点「<b>选择文件夹</b>」，选一次后所有下载直接写进该文件夹（File System Access，参考阿抖，不再经过 Chrome 的另存为窗口）。<br>
+          也可以把 Chrome 的默认下载目录改成目标文件夹（<a href="#" id="lnk-download-settings">打开 Chrome 下载设置</a> → 位置 → 更改），或用下方「子文件夹」填相对路径（如 <code>buffer</code> / <code>抖音批量</code>）。
         </p>
         <div class="form-group">
           <label for="opt-subdir">默认下载目录下的子文件夹（可选）</label>

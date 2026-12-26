@@ -24,6 +24,14 @@
 
     <div id="status-bar" class="status-bar hidden"></div>
 
+    <!-- 保存文件夹：选一次后所有下载直接写入该文件夹（File System Access，不弹另存为） -->
+    <div id="save-dir-bar" class="save-dir-bar hidden">
+      <span class="save-dir-label">保存到：</span>
+      <span id="save-dir-name" class="save-dir-name">默认下载目录</span>
+      <button id="btn-pick-dir" class="btn btn-sm btn-outline">选择文件夹</button>
+      <button id="btn-reset-dir" class="btn btn-sm btn-outline hidden">默认</button>
+    </div>
+
     <!-- Global, always-visible job progress (HLS/raw/card jobs) -->
     <div id="global-progress" class="global-progress hidden">
       <div class="gp-head">
@@ -90,6 +98,7 @@
   </div>
 
   <!-- 复用内容脚本那套图片身份规则，避免两处各写一份、日后改一边忘一边 -->
+  <script src="../shared/dir-store.js"></script>
   <script src="../content/note-group.js"></script>
   <script src="popup.js"></script>
 </body>

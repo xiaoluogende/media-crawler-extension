@@ -357,6 +357,52 @@
     });
   }
 
+  // ---- 用户选定的保存文件夹（File System Access，参考「阿抖」） ----
+  // 不走 Chrome 的「另存为」窗口（切换盘符 / 展开文件夹会卡死）：popup 里用
+  // showDirectoryPicker 选一次目录、句柄存在 IndexedDB，这里直接
+  // getFileHandle → createWritable → write(file) 写进那个文件夹。
+  // 没选目录 / 权限失效（浏览器重启后可能降回 prompt）→ 返回失败，调用方回退默认下载目录。
+  function saveToPickedDir(file, filename) {
+    return new Promise(function (resolve) {
+      try {
+        if (typeof McDirStore === 'undefined' || !McDirStore || !McDirStore.get) {
+          resolve({ ok: false, noDir: true });
+          return;
+        }
+      } catch (e) { resolve({ ok: false, noDir: true }); return; }
+      McDirStore.get('saveDir').then(function (dir) {
+        if (!dir || typeof dir.getFileHandle !== 'function') {
+          resolve({ ok: false, noDir: true });
+          return;
+        }
+        var permP;
+        try {
+          permP = (typeof dir.queryPermission === 'function')
+            ? dir.queryPermission({ mode: 'readwrite' })
+            : Promise.resolve('granted');
+        } catch (e) { permP = Promise.resolve('prompt'); }
+        return Promise.resolve(permP).then(function (perm) {
+          if (perm !== 'granted') {
+            resolve({ ok: false, needPermission: true });
+            return;
+          }
+          var name = String(filename || 'media').replace(/[\\/:*?"<>|\r\n\t]+/g, ' ').trim() || 'media';
+          return dir.getFileHandle(name, { create: true }).then(function (fh) {
+            return fh.createWritable();
+          }).then(function (w) {
+            return w.write(file).then(function () {
+              return w.close();
+            }).then(function () {
+              resolve({ ok: true, via: 'picked-dir', filename: name, dirName: dir.name || '' });
+            });
+          });
+        });
+      }).catch(function (e) {
+        resolve({ ok: false, error: String((e && e.message) || e) });
+      });
+    });
+  }
+
   // ---- 页面内任务（B站/抖音）的成品保存 ----
   // 内容脚本把成品分块（base64）传过来 → 写进 OPFS 临时文件 → 生成扩展同源 blob URL
   // → 走 saveBlobUrl（后台 chrome.downloads 保存并等落盘/取消）。
@@ -409,17 +455,23 @@
     }).then(function (res) {
       var file = res.file;
       if (!file || !file.size) throw new Error('保存内容为空（0 字节）');
-      var blobUrl = URL.createObjectURL(file);
-      return readSaveOptions().then(function (saveOpts) {
-        return saveBlobUrl(blobUrl, rec.filename, saveOpts);
-      }).then(function (sr) {
-        setTimeout(function () {
-          try { URL.revokeObjectURL(blobUrl); } catch (e) {}
-          try { rec.sink.remove(); } catch (e) {}
-        }, 600000);
-        if (sr.cancelled) return { ok: false, cancelled: true };
-        if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
-        return { ok: true, fileSize: file.size };
+      return saveToPickedDir(file, rec.filename).then(function (dr) {
+        if (dr && dr.ok) {
+          setTimeout(function () { try { rec.sink.remove(); } catch (e) {} }, 600000);
+          return { ok: true, fileSize: file.size, filename: dr.filename || rec.filename };
+        }
+        var blobUrl = URL.createObjectURL(file);
+        return readSaveOptions().then(function (saveOpts) {
+          return saveBlobUrl(blobUrl, rec.filename, saveOpts);
+        }).then(function (sr) {
+          setTimeout(function () {
+            try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+            try { rec.sink.remove(); } catch (e) {}
+          }, 600000);
+          if (sr.cancelled) return { ok: false, cancelled: true };
+          if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
+          return { ok: true, fileSize: file.size, filename: rec.filename };
+        });
       });
     }).then(function (r) {
       post({ action: 'pageSaveDone', saveId: saveId, ok: !!r.ok, cancelled: !!r.cancelled, error: '' });
@@ -522,25 +574,34 @@
         finalName = filename;
         finalBuildMode = (window.MediaMuxer && window.MediaMuxer._internals && window.MediaMuxer._internals.getBuildMode)
           ? window.MediaMuxer._internals.getBuildMode() : '';
-        var blobUrl = URL.createObjectURL(file);
-        return readSaveOptions().then(function (saveOpts) {
-          return saveBlobUrl(blobUrl, filename, saveOpts);
-        }).then(function (sr) {
-          if (sr.cancelled) {
-            // 用户取消了保存位置选择：成品留在 OPFS，任务转「待保存」，可重新保存，不用重下
-            try { URL.revokeObjectURL(blobUrl); } catch (e) {}
-            var ce = new Error('已取消保存');
-            ce.saveCancelled = true;
-            ce.fileSize = fileSize;
-            throw ce;
+        // 优先写进用户选定的文件夹（不弹另存为、不会卡死）；否则回退默认下载目录
+        return saveToPickedDir(file, filename).then(function (dr) {
+          if (dr && dr.ok) {
+            setTimeout(function () { try { sink.remove(); } catch (e) {} }, 600000);
+            return {
+              ok: true, filename: dr.filename || filename, skipped: (out && out.skipped) || 0,
+              fileSize: fileSize, via: dr.via || 'picked-dir', buildMode: finalBuildMode
+            };
           }
-          // 给浏览器留足时间把文件接走，再删临时文件
-          setTimeout(function () {
-            try { URL.revokeObjectURL(blobUrl); } catch (e) {}
-            sink.remove();
-          }, 600000);
-          if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
-          return { ok: true, filename: filename, skipped: (out && out.skipped) || 0, fileSize: fileSize, via: sr.via, buildMode: finalBuildMode };
+          var blobUrl = URL.createObjectURL(file);
+          return readSaveOptions().then(function (saveOpts) {
+            return saveBlobUrl(blobUrl, filename, saveOpts);
+          }).then(function (sr) {
+            if (sr.cancelled) {
+              try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+              var ce = new Error('已取消保存');
+              ce.saveCancelled = true;
+              ce.fileSize = fileSize;
+              throw ce;
+            }
+            // 给浏览器留足时间把文件接走，再删临时文件
+            setTimeout(function () {
+              try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+              sink.remove();
+            }, 600000);
+            if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
+            return { ok: true, filename: filename, skipped: (out && out.skipped) || 0, fileSize: fileSize, via: sr.via, buildMode: finalBuildMode };
+          });
         });
       });
     }).then(function (r) {
@@ -600,30 +661,45 @@
     }).then(function (res) {
       var file = res.file, root = res.root;
       if (!file || !file.size) throw new Error('找不到已下载的临时文件，请重新下载');
-      var blobUrl = URL.createObjectURL(file);
-      return readSaveOptions().then(function (saveOpts) {
-        return saveBlobUrl(blobUrl, filename, saveOpts);
-      }).then(function (sr) {
-        if (sr.cancelled) {
-          try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+      return saveToPickedDir(file, filename).then(function (dr) {
+        if (dr && dr.ok) {
+          setTimeout(function () {
+            try {
+              var p0 = root.removeEntry(name);
+              if (p0 && p0.catch) p0.catch(function () {});
+            } catch (e) {}
+          }, 600000);
           done({
-            ok: false, saveCancelled: true, fileSize: file.size,
-            filename: filename, buildMode: task.buildMode || ''
+            ok: true, filename: dr.filename || filename, skipped: task.skipped || 0,
+            fileSize: file.size, via: dr.via || 'picked-dir', buildMode: task.buildMode || ''
           });
           return;
         }
-        // 保存成功后给浏览器留时间接走文件，10 分钟后清理 OPFS 临时文件
-        setTimeout(function () {
-          try { URL.revokeObjectURL(blobUrl); } catch (e) {}
-          try {
-            var p = root.removeEntry(name);
-            if (p && p.catch) p.catch(function () {});
-          } catch (e) {}
-        }, 600000);
-        if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
-        done({
-          ok: true, filename: filename, skipped: task.skipped || 0,
-          fileSize: file.size, via: sr.via || '', buildMode: task.buildMode || ''
+        var blobUrl = URL.createObjectURL(file);
+        return readSaveOptions().then(function (saveOpts) {
+          return saveBlobUrl(blobUrl, filename, saveOpts);
+        }).then(function (sr) {
+          if (sr.cancelled) {
+            try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+            done({
+              ok: false, saveCancelled: true, fileSize: file.size,
+              filename: filename, buildMode: task.buildMode || ''
+            });
+            return;
+          }
+          // 保存成功后给浏览器留时间接走文件，10 分钟后清理 OPFS 临时文件
+          setTimeout(function () {
+            try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+            try {
+              var p = root.removeEntry(name);
+              if (p && p.catch) p.catch(function () {});
+            } catch (e) {}
+          }, 600000);
+          if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
+          done({
+            ok: true, filename: filename, skipped: task.skipped || 0,
+            fileSize: file.size, via: sr.via || '', buildMode: task.buildMode || ''
+          });
         });
       });
     }).catch(function (err) {
@@ -647,7 +723,7 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       extOf: extOf, fetchText: fetchText, fetchBuffer: fetchBuffer,
-      b64ToBytes: b64ToBytes,
+      b64ToBytes: b64ToBytes, saveToPickedDir: saveToPickedDir,
       createRateMeter: createRateMeter, isUserCancelError: isUserCancelError,
       normalizeSubdir: normalizeSubdir, applySubdir: applySubdir
     };

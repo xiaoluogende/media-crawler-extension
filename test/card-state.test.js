@@ -197,6 +197,55 @@ assert.ok(dlCalls.length >= 1, '应调用 chrome.downloads.download');
 assert.strictEqual(dlCalls[dlCalls.length - 1].saveAs, false,
   '保存扩展生成的文件时不能弹另存为（saveAs 必须为 false，否则 Chrome 卡死）');
 
+// ---------- 11. v2.16.2：用户选定文件夹直接写入（File System Access，不弹另存为） ----------
+// 参考阿抖：popup 选一次目录，offscreen 用句柄直接写文件，绕过 Chrome 的另存为窗口
+// （切换盘符 / 展开文件夹会卡死）。
+var written = { name: '', size: 0 };
+global.McDirStore = {
+  get: function () {
+    return Promise.resolve({
+      name: 'F盘目录',
+      queryPermission: function () { return Promise.resolve('granted'); },
+      getFileHandle: function (name, opts) {
+        written.name = name;
+        return Promise.resolve({
+          createWritable: function () {
+            return Promise.resolve({
+              write: function (f) { written.size = f.size; return Promise.resolve(); },
+              close: function () { return Promise.resolve(); }
+            });
+          }
+        });
+      }
+    });
+  }
+};
+var picked = await O.saveToPickedDir(new Blob([new Uint8Array(10)]), '批量视频.mp4');
+assert.strictEqual(picked.ok, true, '选定文件夹应直接写入成功');
+assert.strictEqual(picked.via, 'picked-dir', '保存方式标 picked-dir');
+assert.strictEqual(written.name, '批量视频.mp4', '文件名传给目录');
+assert.strictEqual(written.size, 10, '字节写进文件');
+
+// 权限失效（浏览器重启后降回 prompt）→ 明确返回 needPermission，让调用方回退默认下载目录
+global.McDirStore = {
+  get: function () {
+    return Promise.resolve({
+      name: 'F盘目录',
+      queryPermission: function () { return Promise.resolve('prompt'); },
+      getFileHandle: function () { throw new Error('不应调用 getFileHandle'); }
+    });
+  }
+};
+var noPerm = await O.saveToPickedDir(new Blob([new Uint8Array(1)]), 'x.mp4');
+assert.strictEqual(noPerm.ok, false, '权限失效不能假装写入成功');
+assert.strictEqual(noPerm.needPermission, true, '告知调用方回退默认下载目录');
+
+// 没选过目录 → noDir，回退默认下载目录
+delete global.McDirStore;
+var noDir = await O.saveToPickedDir(new Blob([new Uint8Array(1)]), 'y.mp4');
+assert.strictEqual(noDir.ok, false);
+assert.strictEqual(noDir.noDir, true, '没选目录时回退默认下载目录');
+
 console.log('所有断言通过 ✔');
 console.log('  队列任务完成 → 卡片已下载；保存被取消 → 待另存；另存成功 → 已下载');
 console.log('  移除待另存任务 → 卡片状态清掉');
@@ -204,5 +253,6 @@ console.log('  页面内任务：onCreated/onChanged 观察保存结果，取消
 console.log('  扩展自己的保存不会误配给页面任务；迟到的完成可把待另存升级成已下载');
 console.log('  页面内任务成品分块转发 offscreen 保存，完成/取消/失败都更新卡片并通知内容脚本');
 console.log('  扩展保存固定 saveAs:false（不弹另存为窗口，避免 Chrome 卡死）');
+console.log('  选定文件夹后直接写入（File System Access），权限失效/未选目录时回退默认下载目录');
 process.exit(0);
 })().catch(function (e) { console.error(e); process.exit(1); });

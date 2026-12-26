@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Media Crawler - 媒体资源嗅探下载",
-  "version": "2.16.1",
+  "version": "2.16.2",
   "description": "自动嗅探网页中播放的音频/视频资源，智能区分音视频；支持 B站 DASH 音视频合并、抖音混流短视频与图文图集打包、HLS（m3u8/数百个 ts 分片）自动下载合并，无需外部工具。",
   "minimum_chrome_version": "111",
   "permissions": [

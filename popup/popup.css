@@ -747,6 +747,30 @@ body::after {
 }
 .queue-err { color: #fca5a5; }
 
+/* 保存文件夹栏（File System Access：直接写选定文件夹，不弹另存为） */
+.save-dir-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 10px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+}
+.save-dir-label { color: var(--ink-dim); flex: none; }
+.save-dir-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgba(255, 255, 255, 0.9);
+  font-weight: 600;
+}
+.save-dir-bar .btn { flex: none; }
+
 /* 抖音批量下载面板（喜欢列表 / 博主主页） */
 .batch-desc {
   font-size: 12px;
