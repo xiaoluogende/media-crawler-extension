@@ -1503,11 +1503,11 @@
     if (isLike) {
       if (likeBtn) likeBtn.classList.remove('hidden');
       if (authorBtn) authorBtn.classList.add('hidden');
-      if (desc) desc.textContent = '当前是「喜欢」列表页：一键收集并下载全部喜欢的视频（页面会自动滚动加载）。文件直接保存到默认下载目录（不弹另存为）。';
+      if (desc) desc.textContent = '当前是「喜欢」列表页：一键收集并下载全部喜欢的视频（页面会自动滚动加载）。默认跳过图文笔记，勾选「包含图文」会把图片打包成 zip。';
     } else {
       if (likeBtn) likeBtn.classList.add('hidden');
       if (authorBtn) authorBtn.classList.remove('hidden');
-      if (desc) desc.textContent = '当前是博主主页：一键下载这位博主发布的所有视频。文件直接保存到默认下载目录（不弹另存为）。';
+      if (desc) desc.textContent = '当前是博主主页：一键下载这位博主发布的所有视频。默认跳过图文笔记，勾选「包含图文」会把图片打包成 zip。';
     }
     renderBatchProgress();
   }
@@ -1539,10 +1539,12 @@
       else stopBtn.classList.add('hidden');
     }
     var label = document.getElementById('batch-progress-text');
+    var skipped = batchState.skippedNotes || 0;
+    var skipTxt = skipped ? '（跳过 ' + skipped + ' 条图文）' : '';
     if (label) {
       label.textContent = text || (active
-        ? '批量下载中：已完成 ' + done + ' / ' + total + (failed ? '（失败 ' + failed + '）' : '')
-        : '批量下载完成：成功 ' + done + ' / ' + total + (failed ? '，失败 ' + failed : ''));
+        ? '批量下载中：已完成 ' + done + ' / ' + total + (failed ? '（失败 ' + failed + '）' : '') + skipTxt
+        : '批量下载完成：成功 ' + done + ' / ' + total + (failed ? '，失败 ' + failed : '') + skipTxt);
     }
   }
 
@@ -1550,6 +1552,9 @@
     if (batchState.active) return;
     var info = douyinUserPageInfo(currentTabUrl);
     if (!info) return;
+    var includeNotes = false;
+    var chkNotes = document.getElementById('chk-batch-notes');
+    if (chkNotes && chkNotes.checked) includeNotes = true;
     var likeBtn = document.getElementById('btn-batch-like');
     var authorBtn = document.getElementById('btn-batch-author');
     if (likeBtn) likeBtn.disabled = true;
@@ -1571,12 +1576,28 @@
         showStatus('warn', '没有找到可下载的视频（请确认列表已加载，或页面是否改版）');
         return;
       }
+      // 默认跳过图文笔记（detail.video 里是 BGM，不是内容画面）；勾选「包含图文」
+      // 才把图文也传下去（内容脚本会把图片打包成 zip 下载）。
+      var skipped = 0;
+      if (!includeNotes) {
+        var todo = [];
+        items.forEach(function (it) {
+          if (it && it.type === 'note') skipped++;
+          else todo.push(it);
+        });
+        items = todo;
+        if (!items.length) {
+          showStatus('warn', '列表里全是图文笔记（' + skipped + ' 条），已跳过 —— 勾选「包含图文」可把图片打包下载');
+          return;
+        }
+      }
       var batchId = 'batch-' + Date.now();
-      batchState = { active: true, batchId: batchId, kind: kind, total: items.length };
-      showStatus('info', '找到 ' + items.length + ' 条视频，开始批量下载…');
-      renderBatchProgress('批量下载中：已完成 0 / ' + items.length);
+      batchState = { active: true, batchId: batchId, kind: kind, total: items.length, skippedNotes: skipped };
+      showStatus('info', '找到 ' + items.length + ' 条' + (includeNotes ? '（含图文，图片将打包 zip）' : '') +
+        (skipped ? '（跳过 ' + skipped + ' 条图文）' : '') + '，开始批量下载…');
+      renderBatchProgress('批量下载中：已完成 0 / ' + items.length + (skipped ? '（跳过 ' + skipped + ' 条图文）' : ''));
       chrome.tabs.sendMessage(currentTabId, {
-        action: 'batchDownload', batchId: batchId, kind: kind, items: items
+        action: 'batchDownload', batchId: batchId, kind: kind, items: items, includeNotes: includeNotes
       }, function (r) {
         if (chrome.runtime.lastError || !r || !r.ok) {
           batchState.active = false;

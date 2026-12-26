@@ -742,6 +742,64 @@ settle().then(function () {
     assert.ok(app18.doc.getElementById('batch-section').classList.contains('hidden'), '非抖音页面隐藏批量面板');
   });
 }).then(function () {
+  // ---------- 19. v2.16.3：批量下载默认跳过图文，勾选「包含图文」才带上 ----------
+  var app19 = boot({
+    pageUrl: 'https://www.douyin.com/user/MS4wLjABAAAA_notes',
+    collectItems: [
+      { id: '7700000000000010001', title: '视频一', type: 'video' },
+      { id: '7700000000000010002', title: '图文一', type: 'note' }
+    ]
+  });
+  return settle().then(function () {
+    var chk19 = app19.doc.getElementById('chk-batch-notes');
+    assert.ok(chk19, '批量面板有「包含图文」选项');
+    assert.ok(!chk19.checked, '默认不勾选（跳过图文）');
+    app19.doc.getElementById('btn-batch-author')._listeners.click();
+    return settle().then(function () {
+      var bd = app19.tabSent.filter(function (x) { return x.msg && x.msg.action === 'batchDownload'; }).pop();
+      assert.ok(bd, '应启动批量下载');
+      assert.strictEqual(bd.msg.items.length, 1, '默认跳过图文：只传视频那一条');
+      assert.strictEqual(bd.msg.items[0].type, 'video', '留下的是视频');
+      assert.strictEqual(bd.msg.includeNotes, false, 'includeNotes=false');
+      var txt = app19.doc.getElementById('batch-progress-text').textContent;
+      assert.ok(/跳过 1 条图文/.test(txt), '面板提示跳过图文：' + txt);
+    });
+  });
+}).then(function () {
+  // 勾选「包含图文」→ 图文也传下去（内容脚本打包成 zip）
+  var app19b = boot({
+    pageUrl: 'https://www.douyin.com/user/MS4wLjABAAAA_notes2',
+    collectItems: [
+      { id: '7700000000000010003', title: '视频二', type: 'video' },
+      { id: '7700000000000010004', title: '图文二', type: 'note' }
+    ]
+  });
+  return settle().then(function () {
+    app19b.doc.getElementById('chk-batch-notes').checked = true;
+    app19b.doc.getElementById('btn-batch-author')._listeners.click();
+    return settle().then(function () {
+      var bd = app19b.tabSent.filter(function (x) { return x.msg && x.msg.action === 'batchDownload'; }).pop();
+      assert.ok(bd, '应启动批量下载');
+      assert.strictEqual(bd.msg.items.length, 2, '勾选后图文也带上');
+      assert.strictEqual(bd.msg.includeNotes, true, 'includeNotes=true');
+    });
+  });
+}).then(function () {
+  // 全是图文且未勾选 → 不启动，提示勾选
+  var app19c = boot({
+    pageUrl: 'https://www.douyin.com/user/MS4wLjABAAAA_notes3',
+    collectItems: [{ id: '7700000000000010005', title: '图文三', type: 'note' }]
+  });
+  return settle().then(function () {
+    app19c.doc.getElementById('btn-batch-author')._listeners.click();
+    return settle().then(function () {
+      assert.strictEqual(app19c.tabSent.filter(function (x) { return x.msg && x.msg.action === 'batchDownload'; }).length, 0,
+        '全是图文且未勾选 → 不启动批量下载');
+      assert.ok(/全是图文/.test(app19c.doc.getElementById('status-bar').textContent),
+        '提示全是图文：' + app19c.doc.getElementById('status-bar').textContent);
+    });
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  节目区和「其他媒体资源」都只留当前视频；认不出当前视频时不筛（安全退化）');
   console.log('  长视频之后切到短视频，不会再保留下载上一个');
@@ -752,6 +810,7 @@ settle().then(function () {
   console.log('  抖音 feed 的完整文件不被"有独立音频轨"否定，走单文件下载');
   console.log('  抖音下载走 detail 接口任务（按 awemeId 现取标题+可用地址）');
   console.log('  喜欢页/博主主页显示批量下载面板，点击先收集列表再逐条入队（batchDownload）');
+  console.log('  批量下载默认跳过图文（BGM 不再被误下），勾选「包含图文」才带上图文打包 zip');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

@@ -2144,17 +2144,33 @@
     batchRun = null;
     chrome.runtime.sendMessage({
       action: 'batchDone', batchId: b.batchId, kind: b.kind,
-      total: b.total, done: b.done, failed: b.failed
+      total: b.total, done: b.done, failed: b.failed, skippedNotes: b.skippedNotes || 0
     }).catch(function () {});
   }
 
-  function runBatch(batchId, items, kind) {
+  function runBatch(batchId, items, kind, opts) {
+    opts = opts || {};
     if (batchRun && batchRun.active) {
       return { ok: false, error: '已有批量下载在进行中，请等它结束或先停止' };
     }
+    var includeNotes = !!opts.includeNotes;
+    var skippedNotes = 0;
+    var todo = [];
+    for (var bi = 0; bi < items.length; bi++) {
+      var bit = items[bi] || {};
+      if (bit.type === 'note' && !includeNotes) { skippedNotes++; continue; }
+      todo.push(bit);
+    }
+    if (!todo.length) {
+      return {
+        ok: false, skippedNotes: skippedNotes,
+        error: '列表里全是图文笔记（' + skippedNotes + ' 条），已跳过 —— 勾选「包含图文」可把图片打包下载'
+      };
+    }
     batchRun = {
       active: true, batchId: batchId, kind: kind || 'batch',
-      items: items, index: 0, done: 0, failed: 0, total: items.length, currentJobId: ''
+      items: todo, index: 0, done: 0, failed: 0, total: todo.length,
+      skippedNotes: skippedNotes, currentJobId: ''
     };
     function next() {
       if (!batchRun || !batchRun.active) { batchFinish(); return; }
@@ -2163,7 +2179,7 @@
       var it = batchRun.items[idx] || {};
       var jobId = batchId + '-' + idx;
       var base = dySafeName(it.title) || ('douyin-' + it.id);
-      var job = { id: jobId, awemeId: it.id, base: base, title: it.title || base };
+      var job = { id: jobId, awemeId: it.id, base: base, title: it.title || base, includeNotes: includeNotes };
       batchRun.currentJobId = jobId;
       chrome.runtime.sendMessage({
         action: 'queueEnqueue',
@@ -2306,11 +2322,31 @@
         if (al[ai] && !aSeen[al[ai]]) { aSeen[al[ai]] = 1; audio.push(al[ai]); }
       }
     } catch (e) {}
+    // 图文笔记：detail.images 非空。此时 detail.video 里是 BGM/音频（不是内容画面），
+    // 绝不能把 video 地址当视频下载 —— 以前批量下载图文时下到的就是 BGM。
+    var images = [];
+    var imSeen = {};
+    try {
+      var imList = detail.images || [];
+      for (var im = 0; im < imList.length; im++) {
+        var one = imList[im] || {};
+        var iu = one.url_list || one.urlList || [];
+        for (var ij = 0; ij < iu.length; ij++) {
+          var u2 = String(iu[ij] || '');
+          if (!u2 || !/^https?:\/\//i.test(u2) || imSeen[u2]) continue;
+          imSeen[u2] = 1;
+          images.push(u2);
+          break;   // 每张图取第一个可用地址
+        }
+      }
+    } catch (e) {}
     return {
       id: String(detail.aweme_id || ''),
       title: title,
       urls: urls,
-      audio: audio
+      audio: audio,
+      isNote: images.length > 0,
+      images: images
     };
   }
 
@@ -2363,12 +2399,27 @@
     report(job.id, 3, '正在获取视频信息…');
     return douyinDetail(wantId).then(function (data) {
       var info = dyDetailInfo(data);
-      if (!info || !info.urls.length) {
-        throw new Error('详情接口没有返回可用的视频地址（可能需要登录，或接口被限制）');
-      }
+      if (!info) throw new Error('详情接口没有返回内容（可能需要登录，或接口被限制）');
       // 详情接口返回的必须是请求的那个视频（防止接口/参数错位拿到别的视频）
       if (info.id && wantId && info.id !== wantId) {
         throw new Error('详情接口返回的视频 id（' + info.id + '）与请求的不一致（' + wantId + '）');
+      }
+      // 图文笔记（detail.images 非空）：detail.video 里是 BGM/音频，不是内容画面。
+      // 批量下载默认跳过（job.includeNotes === false）；勾选「包含图文」或单条下载时
+      // 把图片逐张下载并打包成 zip（复用 jobGallery）。
+      if (info.isNote) {
+        if (job.includeNotes === false) {
+          return { ok: false, skipped: true, error: '图文笔记，已跳过' };
+        }
+        var baseN = dySafeName(info.title) || dySafeName(job.base) || dySafeName(job.title) || 'douyin';
+        report(job.id, 5, '图文笔记：正在下载 ' + info.images.length + ' 张图片…');
+        return jobGallery(Object.assign({}, job, {
+          files: info.images.map(function (u) { return { url: u, size: 0 }; }),
+          base: baseN
+        }));
+      }
+      if (!info.urls.length) {
+        throw new Error('详情接口没有返回可用的视频地址（可能需要登录，或接口被限制）');
       }
       var base = dySafeName(info.title) || dySafeName(job.base) || dySafeName(job.title) || 'douyin';
       var filename = base + '.mp4';
@@ -2892,7 +2943,7 @@
     if (msg.action === 'batchDownload') {
       var bItems = msg.items || [];
       if (!bItems.length) { sendResponse({ ok: false, error: '列表为空' }); return; }
-      sendResponse(runBatch(msg.batchId, bItems, msg.kind));
+      sendResponse(runBatch(msg.batchId, bItems, msg.kind, { includeNotes: !!msg.includeNotes }));
       return;
     }
     if (msg.action === 'stopBatch') {

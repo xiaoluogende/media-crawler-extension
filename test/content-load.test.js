@@ -858,6 +858,38 @@ return jxScanP.then(function (jxScan) {
     assert.strictEqual(r.items[1].type, 'note', '图文标 note');
   });
 }).then(function () {
+  // ---------- 30. v2.16.3：图文笔记识别 + 批量默认跳过 ----------
+  // 图文笔记的 detail.video 里是 BGM/音频，不是内容画面 —— 以前批量下载会误下 BGM。
+  var dn = loadBundle({ title: '抖音' }, 'https://www.douyin.com/user/self?showTab=like');
+  var noteDetail = {
+    aweme_detail: {
+      aweme_id: '7700000000000010001',
+      desc: '图文笔记标题',
+      preview_title: '图文笔记标题',
+      video: { play_addr: { url_list: ['https://v1-web-prime.douyinvod.com/video/tos/cn/bgm/?a=1'] } },
+      images: [
+        { url_list: ['https://p3-pc-sign.douyinpic.com/tos-cn-i-1.jpeg?x=1'] },
+        { url_list: ['https://p3-pc-sign.douyinpic.com/tos-cn-i-2.jpeg?x=1'] }
+      ]
+    }
+  };
+  var ni = dn.__mcDyDetailInfo(noteDetail);
+  assert.strictEqual(ni.isNote, true, 'detail.images 非空 → 图文笔记');
+  assert.strictEqual(ni.images.length, 2, '提取两张图片地址');
+  assert.ok(/douyinpic\.com/.test(ni.images[0]), '图片地址取 url_list 第一个');
+  var vidDetail = { aweme_detail: {
+    aweme_id: '2', desc: 'v',
+    video: { play_addr: { url_list: ['https://v1-web-prime.douyinvod.com/video/tos/cn/x/?a=1'] } }, images: []
+  } };
+  assert.strictEqual(dn.__mcDyDetailInfo(vidDetail).isNote, false, '没有 images → 普通视频');
+  // 批量默认跳过图文：全是图文时不启动下载
+  return dn._send({ action: 'batchDownload', batchId: 'b-note', kind: 'like',
+    items: [{ id: '7700000000000010001', title: '图文一', type: 'note' }] }).then(function (r) {
+    assert.strictEqual(r.ok, false, '全是图文且未勾选包含图文 → 不启动批量下载');
+    assert.ok(/图文/.test(r.error || ''), '提示是图文已跳过：' + r.error);
+    assert.strictEqual(r.skippedNotes, 1, '报告跳过的图文数量');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  整串内容脚本加载期不抛（抛了后面全不执行，只剩一个孤帧）');
   console.log('  推荐流换片靠 DOM 上的当前视频 id（currentSrc 在抖音上是空的，不能用）');
@@ -876,6 +908,7 @@ return jxScanP.then(function (jxScan) {
   console.log('  页面内任务成品分块交给扩展保存（不再页面 <a download> 大 blob）');
   console.log('  页面内任务进度同时发 jobProgress 与 queueProgress（队列展示/取消）');
   console.log('  抖音批量下载：DOM 列表收集去重（/video/ 与 /note/），空列表/无任务校验');
+  console.log('  图文笔记识别（images 非空），批量默认跳过图文、报告跳过数量');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

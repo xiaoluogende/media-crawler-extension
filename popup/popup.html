@@ -51,6 +51,10 @@
         <button id="btn-batch-author" class="btn btn-accent btn-sm hidden">一键下载博主所有视频</button>
         <button id="btn-batch-stop" class="btn btn-sm btn-outline hidden">停止</button>
       </div>
+      <label class="batch-notes-opt" title="默认跳过图文笔记（以前会误下成 BGM）；勾选后把图文里的图片打包成 zip 下载">
+        <input type="checkbox" id="chk-batch-notes">
+        <span>包含图文（图片打包 zip）</span>
+      </label>
       <div id="batch-progress" class="batch-progress hidden">
         <div id="batch-progress-bar" class="queue-bar"><div id="batch-progress-fill" class="queue-fill" style="width:0%"></div></div>
         <div id="batch-progress-text" class="batch-progress-text"></div>
