@@ -1512,6 +1512,7 @@
         return Promise.reject(new Error('所有抓取通道均失败：' + errors.join('；')));
       }
       return attempts[i].run().catch(function (err) {
+        if (err && err.cancelled) throw err;   // 用户取消：不再换通道重试
         errors.push(attempts[i].name + ': ' + (err && err.message || err));
         return next(i + 1);
       });
@@ -1527,7 +1528,8 @@
   function fetchFull(url, expectedSize, onProgress) {
     // 有些 CDN 不接受裸 GET，必须带 Range —— 抖音就是这类。裸 GET 失败时先重试一次，
     // 别急着走"浏览器直接下载"那条路（跨域时它只会存下一个网页）。
-    return fetchBytes(url, onProgress, {}).catch(function () {
+    return fetchBytes(url, onProgress, {}).catch(function (e) {
+      if (e && e.cancelled) throw e;   // 用户取消：不再换 Range 重试
       return fetchBytes(url, onProgress, { range: 'bytes=0-' });
     }).then(function (r) {
       r.expectedSize = expectedSize || 0;
@@ -1870,7 +1872,19 @@
       var pf0 = pending[d.requestId];
       if (pf0 && pf0.type === 'fetch') {
         if (pf0.arm) pf0.arm();
-        if (pf0.onProgress) pf0.onProgress({ loaded: d.loaded, total: d.total, stage: 'downloading' });
+        if (pf0.onProgress) {
+          try {
+            pf0.onProgress({ loaded: d.loaded, total: d.total, stage: 'downloading' });
+          } catch (e) {
+            // 用户取消：进度回调里抛的取消错误要 reject 这个 fetch，并通知页面中止
+            if (e && e.cancelled) {
+              delete pending[d.requestId];
+              if (pf0.timer) clearTimeout(pf0.timer);
+              pf0.reject(e);
+              try { window.postMessage({ __MC_TYPE__: 'MC_FETCH_ABORT', requestId: d.requestId }, '*'); } catch (x) {}
+            }
+          }
+        }
       }
       return;
     }
@@ -1919,20 +1933,61 @@
   });
 
   // ---------- Progress reporting to popup ----------
-  function report(jobId, percent, label) {
-    // 弹窗可能已经关了 —— 页面内的进度条是用户唯一能看到进度的地方
-    hudProgress(percent, label);
-    // 100% 之后收起来，别一直挂在那儿
-    if (percent >= 100) {
-      setTimeout(function () { if (!hudBusy) hudProgress(null); }, 2500);
+  // 页面内任务（B站/抖音）也登记在后台下载队列里（page 任务）：进度同时发给
+  // 弹窗（jobProgress，更新卡片按钮进度）和后台队列（queueProgress，驱动弹窗
+  // 「下载队列」区与页面浮层 HUD 的任务卡片 / 头部进度 / 速率）。
+  var cancelledJobs = {};
+  var jobMeters = {};
+
+  function jobSpeedOf(jobId, loaded) {
+    var m = jobMeters[jobId];
+    if (!m) m = jobMeters[jobId] = { samples: [], lastBytes: 0, lastMoveAt: 0, rate: 0 };
+    var now = Date.now();
+    if (typeof loaded !== 'number' || loaded < 0) return m.rate || 0;
+    if (loaded < m.lastBytes) loaded = m.lastBytes;
+    if (loaded > m.lastBytes) { m.lastBytes = loaded; m.lastMoveAt = now; }
+    m.samples.push({ t: now, b: loaded });
+    while (m.samples.length > 2 && now - m.samples[0].t > 3000) m.samples.shift();
+    if (!m.lastMoveAt || now - m.lastMoveAt > 1500) { m.rate = 0; return 0; }
+    if (m.samples.length < 2) { m.rate = 0; return 0; }
+    var a = m.samples[0], b = m.samples[m.samples.length - 1];
+    var dt = (b.t - a.t) / 1000;
+    m.rate = dt > 0.05 ? Math.max(0, Math.round((b.b - a.b) / dt)) : 0;
+    return m.rate;
+  }
+
+  function report(jobId, percent, label, stats) {
+    if (jobId && cancelledJobs[jobId]) {
+      var ce = new Error('已取消');
+      ce.cancelled = true;
+      throw ce;
     }
+    var pct = Math.max(0, Math.min(100, Math.round(percent)));
+    var loaded = stats && typeof stats.loaded === 'number' ? stats.loaded : -1;
+    var total = stats && typeof stats.total === 'number' ? stats.total : 0;
+    var speed = loaded >= 0 ? jobSpeedOf(jobId, loaded) : 0;
+    // 弹窗卡片按钮上的进度
     chrome.runtime.sendMessage({
       action: 'jobProgress',
       jobId: jobId,
-      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      percent: pct,
       label: label || ''
     }).catch(function () {});
+    // 后台队列条目（弹窗「下载队列」+ 页面浮层 HUD）
+    var qm = {
+      action: 'queueProgress',
+      taskId: jobId,
+      percent: pct,
+      label: label || '',
+      speed: speed
+    };
+    if (loaded >= 0) qm.loaded = loaded;
+    if (total > 0) qm.total = total;
+    chrome.runtime.sendMessage(qm).catch(function () {});
   }
+
+  window.__mcReport = report;
+  window.__mcCancelJob = function (id) { cancelledJobs[id] = true; };
 
   // ---------- Download jobs ----------
   var runningJobs = {};
@@ -2070,7 +2125,9 @@
       });
     }
     return viaMain('omit').catch(function (e1) {
+      if (e1 && e1.cancelled) throw e1;
       return viaMain('include').catch(function (e2) {
+        if (e2 && e2.cancelled) throw e2;
         throw new Error('页面内抓取失败：' + (e2 && e2.message || e1 && e1.message || '未知错误'));
       });
     });
@@ -2099,7 +2156,7 @@
         report(job.id, 8, '正在下载（候选 ' + idx + '/' + info.urls.length + '）…');
         return dyFetchPage(url, function (p) {
           var pctv = p.total ? 10 + Math.min(78, (p.loaded / p.total) * 78) : (p.stage === 'connecting' ? 10 : 40);
-          report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total));
+          report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total), { loaded: p.loaded, total: p.total });
         }).then(function (r) {
           if (!dyLooksLikeMedia(r.buffer, r.contentType)) {
             throw new Error('返回的不是媒体（像是网页/文本）');
@@ -2110,6 +2167,7 @@
             return { ok: true, mode: 'raw', filename: filename };
           });
         }).catch(function (err) {
+          if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
           return tryNext((err && err.message) || String(err));
         });
       }
@@ -2136,7 +2194,7 @@
     }
     return fetchFull(job.url, job.expectedSize, function (p) {
       var pctv = p.total ? 5 + Math.min(85, (p.loaded / p.total) * 85) : (p.stage === 'connecting' ? 5 : 30);
-      report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total));
+      report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total), { loaded: p.loaded, total: p.total });
     }).then(function (r) {
       if (looksLikeMarkup(r.buffer)) {
         return {
@@ -2162,6 +2220,7 @@
         return { ok: true, mode: 'raw', warning: shortNote(r) };
       });
     }).catch(function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       // 媒体 CDN 不走"浏览器直接下载"：跨域时 download 属性会被忽略，浏览器按
       // 服务器给的名字存文件（实测存成 www.douyin.com.txt），Chrome 还会弹一句
       // "无法从网站上提取文件"。这条路对媒体从来没用，只会掩盖真实原因。
@@ -2184,7 +2243,7 @@
     report(job.id, 4, kind === 'video' ? '正在连接视频流…' : '正在连接音频流…');
     return fetchFull(job.url, job.expectedSize, function (p) {
       var pctv = p.total ? 6 + Math.min(70, (p.loaded / p.total) * 70) : (p.stage === 'connecting' ? 6 : 25);
-      report(job.id, pctv, (kind === 'video' ? '视频流：' : '音频流：') + progressLabel(p.stage, p.loaded, p.total));
+      report(job.id, pctv, (kind === 'video' ? '视频流：' : '音频流：') + progressLabel(p.stage, p.loaded, p.total), { loaded: p.loaded, total: p.total });
     }).then(function (r) {
       if (!window.MediaMuxer || !window.MediaMuxer.isSupported()) {
         throw new Error('合成模块未加载');
@@ -2201,6 +2260,7 @@
         });
       });
     }).catch(function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       // Fallback: save the untouched bytes (keep .m4s for DASH fragments)
       var rawExt = /\.m4s(?:\?|$)/i.test(job.url) ? 'm4s' : (kind === 'audio' ? 'm4a' : 'mp4');
       return fallbackDownload(job.url, job.base + '.' + rawExt).then(function () {
@@ -2221,7 +2281,8 @@
       var vp = vTotal ? vLoaded / vTotal : (vLoaded ? 0.5 : 0);
       var ap = aTotal ? aLoaded / aTotal : (aLoaded ? 0.5 : 0);
       report(job.id, 4 + (vp + ap) * 41, '下载中… 视频 ' + fmtBytes(vLoaded) + (vTotal ? '/' + fmtBytes(vTotal) : '') +
-        '，音频 ' + fmtBytes(aLoaded) + (aTotal ? '/' + fmtBytes(aTotal) : ''));
+        '，音频 ' + fmtBytes(aLoaded) + (aTotal ? '/' + fmtBytes(aTotal) : ''),
+        { loaded: vLoaded + aLoaded, total: (vTotal || 0) + (aTotal || 0) });
     }
 
     var vPromise = fetchFull(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); });
@@ -2248,6 +2309,7 @@
         });
       });
     }).catch(function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       // Fallback: deliver the two raw streams separately (background downloads
       // first, which neither navigates the page nor triggers popup blockers).
       var delay = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
@@ -2313,6 +2375,7 @@
         });
       });
     }).then(null, function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       return { ok: false, error: 'HLS 下载失败：' + (err.message || err) };
     });
   }
@@ -2327,7 +2390,8 @@
       var vp = vTotal ? vLoaded / vTotal : (vLoaded ? 0.5 : 0);
       var ap = aTotal ? aLoaded / aTotal : (aLoaded ? 0.5 : 0);
       report(job.id, 4 + (vp + ap) * 41, '下载中… 视频 ' + fmtBytes(vLoaded) + (vTotal ? '/' + fmtBytes(vTotal) : '') +
-        '，音频 ' + fmtBytes(aLoaded) + (aTotal ? '/' + fmtBytes(aTotal) : ''));
+        '，音频 ' + fmtBytes(aLoaded) + (aTotal ? '/' + fmtBytes(aTotal) : ''),
+        { loaded: vLoaded + aLoaded, total: (vTotal || 0) + (aTotal || 0) });
     }
 
     var vPromise = fetchFull(job.videoUrl, job.videoSize, function (p) { tick('video', p.loaded, p.total); });
@@ -2354,6 +2418,7 @@
         });
       });
     }).catch(function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       // Fallback: deliver the two raw streams separately (background downloads
       // first, which neither navigates the page nor triggers popup blockers).
       var delay = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
@@ -2400,6 +2465,7 @@
         return { ok: true, mode: 'hls', filename: filename };
       });
     }).then(null, function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       return { ok: false, error: 'HLS 下载失败：' + (err.message || err) };
     });
   }
@@ -2409,7 +2475,7 @@
     report(job.id, 4, '正在连接 TS 视频流…');
     return fetchBytes(job.url, function (p) {
       var pctv = p.total ? 6 + Math.min(72, (p.loaded / p.total) * 72) : (p.stage === 'connecting' ? 6 : 25);
-      report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total));
+      report(job.id, pctv, progressLabel(p.stage, p.loaded, p.total), { loaded: p.loaded, total: p.total });
     }).then(function (r) {
       if (!window.HlsHandler) throw new Error('TS 转封装模块未加载');
       report(job.id, 84, '正在转封装为 MP4…');
@@ -2421,6 +2487,7 @@
         });
       });
     }).catch(function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       return fallbackDownload(job.url, job.base + '.ts').then(function () {
         return { ok: true, mode: 'navigate', warning: '转封装失败，已改为下载原始 TS 文件（' + (err.message || '') + '）' };
       }).catch(function () {
@@ -2458,6 +2525,7 @@
         return { ok: true, mode: 'gallery', filename: filename };
       });
     }).catch(function (err) {
+      if (err && err.cancelled) return { ok: false, cancelled: true, error: '已取消' };
       return { ok: false, error: '图集下载失败：' + (err.message || err) };
     });
   }
@@ -2508,6 +2576,14 @@
       // chrome.downloads.onChanged 捞出来推过来；队列任务也会带 loaded/total/speed。
       if (msg.done) hudProgress(null);
       else hudProgress(msg.percent || 0, (msg.percent || 0) + '%', msg.speed);
+      return;
+    }
+
+    if (msg.action === 'cancelJob') {
+      // 后台队列的「取消」：给页面内任务打标记，下一次进度回调就中止。
+      // 任务还没开始（job 消息未到）也先记下，分发时立刻以取消收尾。
+      if (msg.jobId) cancelledJobs[msg.jobId] = true;
+      sendResponse({ ok: true });
       return;
     }
 
@@ -2582,25 +2658,66 @@
     if (msg.action === 'job') {
       var job = Object.assign({ id: msg.jobId || ('job-' + Date.now()) }, msg);
       if (runningJobs[job.id]) { sendResponse({ ok: false, error: '任务已在进行中' }); return; }
+      if (cancelledJobs[job.id]) {
+        delete cancelledJobs[job.id];
+        chrome.runtime.sendMessage({
+          action: 'queueDone', taskId: job.id, ok: false, cancelled: true, error: '已取消'
+        }).catch(function () {});
+        sendResponse({ ok: false, cancelled: true, error: '已取消' });
+        return;
+      }
       runningJobs[job.id] = job;
       report(job.id, 1, '准备中…');
 
       var exec;
-      if (job.mode === 'dyDetail') exec = jobDyDetail(job);
-      else if (job.mode === 'merge') exec = jobMerge(job);
-      else if (job.mode === 'hls') exec = jobHls(job);
-      else if (job.mode === 'gallery') exec = jobGallery(job);
-      else if (job.mode === 'ts') exec = jobTs(job);
-      else if (job.mode === 'video' || job.mode === 'audio') exec = jobRemux(job);
-      else exec = jobRaw(job);
-
-      exec.then(function (result) {
+      try {
+        if (job.mode === 'dyDetail') exec = jobDyDetail(job);
+        else if (job.mode === 'merge') exec = jobMerge(job);
+        else if (job.mode === 'hls') exec = jobHls(job);
+        else if (job.mode === 'gallery') exec = jobGallery(job);
+        else if (job.mode === 'ts') exec = jobTs(job);
+        else if (job.mode === 'video' || job.mode === 'audio') exec = jobRemux(job);
+        else exec = jobRaw(job);
+      } catch (e) {
+        // job 函数一开始的 report 就可能因「已取消」同步抛错
+        var ec = !!(e && e.cancelled);
         delete runningJobs[job.id];
-        report(job.id, 100, result.warning || (result.ok ? '完成' : result.error));
+        delete cancelledJobs[job.id];
+        delete jobMeters[job.id];
+        chrome.runtime.sendMessage({
+          action: 'queueDone', taskId: job.id, ok: false, cancelled: ec,
+          error: ec ? '已取消' : (e && e.message || '任务失败')
+        }).catch(function () {});
+        sendResponse({ ok: false, cancelled: ec, error: ec ? '已取消' : (e && e.message || '任务失败') });
+        return;
+      }
+
+      function finishJobMsg(result, cancelled) {
+        delete runningJobs[job.id];
+        delete cancelledJobs[job.id];
+        delete jobMeters[job.id];
+        var ok = !!(result && result.ok) && !cancelled;
+        var errMsg = (result && result.error) || '';
+        if (!cancelled) {
+          try {
+            report(job.id, 100, (result && (result.warning || (result.ok ? '完成' : errMsg))) || '');
+          } catch (x) {}
+        }
+        chrome.runtime.sendMessage({
+          action: 'queueDone', taskId: job.id, ok: ok, cancelled: !!cancelled,
+          error: cancelled ? '已取消' : errMsg,
+          filename: (result && result.filename) || '',
+          warning: (result && result.warning) || ''
+        }).catch(function () {});
+        return { ok: ok, cancelled: !!cancelled, error: errMsg };
+      }
+      exec.then(function (result) {
+        finishJobMsg(result, !!(result && result.cancelled));
         sendResponse(Object.assign({ ok: true }, result));
       }).catch(function (e) {
-        delete runningJobs[job.id];
-        sendResponse({ ok: false, error: e.message || '任务失败' });
+        var cancelled = !!(e && e.cancelled);
+        finishJobMsg({ ok: false, error: e.message || '任务失败' }, cancelled);
+        sendResponse({ ok: false, cancelled: cancelled, error: e.message || '任务失败' });
       });
       return true; // async response
     }

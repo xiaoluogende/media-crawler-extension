@@ -126,6 +126,7 @@ function boot(opts) {
   opts = opts || {};
   var doc = makeDocument();
   var tabSent = [];
+  var runtimeSent = [];
   var intervals = [];
 
   var sandbox = {
@@ -141,6 +142,7 @@ function boot(opts) {
       runtime: {
         lastError: null,
         sendMessage: function (msg, cb) {
+          runtimeSent.push(msg);
           if (msg.action === 'getMedia') {
             var resp = { media: opts.media || [], awemeMap: opts.awemeMap || {} };
             // 现读，测试中途改 opts.currentAwemeId 就能模拟"用户刷到了下一条"
@@ -184,7 +186,7 @@ function boot(opts) {
   });
   return {
     sandbox: sandbox, doc: doc, opts: opts,
-    tabSent: tabSent,
+    tabSent: tabSent, runtimeSent: runtimeSent,
     programList: doc.getElementById('program-list'),
     // 手动催一次 popup 的轮询（startPolling 注册的那个回调）
     poll: function () { intervals.forEach(function (fn) { fn(); }); }
@@ -598,6 +600,14 @@ settle().then(function () {
     assert.strictEqual(job13.msg.mode, 'dyDetail', '抖音下载走详情接口任务（标题与地址同源）');
     assert.strictEqual(job13.msg.awemeId, CUR13, '按当前视频 awemeId 现取详情');
     assert.ok(!job13.msg.url, '不再把 feed 里的 play_addr 直接交给下载（会 403）');
+    // v2.15.7：页面内任务（B站/抖音）也登记到后台下载队列（弹窗队列区 + 页面浮层展示）
+    var q13 = app13.runtimeSent.filter(function (x) { return x && x.action === 'queueEnqueue'; }).pop();
+    assert.ok(q13, '页面内任务也要登记到后台下载队列');
+    assert.strictEqual(q13.task.page, true, '标记为页面内任务（后台不交给 offscreen）');
+    assert.strictEqual(q13.task.id, job13.msg.jobId, '队列任务 id 与页面任务 jobId 一致');
+    assert.strictEqual(q13.task.title, '详情标题测试', '队列标题用视频标题');
+    assert.ok(q13.task.cardKey, '带卡片 key（完成后标已下载）');
+    assert.strictEqual(q13.task.tabId, 1, '带 tabId（HUD 接收队列推送）');
   });
 }).then(function () {
   // ---------- 14. 抖音卡片是「完整视频（合并）」形态时也必须走详情接口 ----------

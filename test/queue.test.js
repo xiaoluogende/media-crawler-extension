@@ -187,6 +187,64 @@ assert.strictEqual(queueList().filter(function (t) { return t.id === 't6'; })[0]
 h.send({ action: 'queueClearDone' });
 assert.strictEqual(queueList().length, 0, '清理后 done / failed / cancelled 都应被清掉');
 
+// ---------- 10. v2.15.7：页面内任务（B站/抖音）也进队列展示 ----------
+// 执行在内容脚本里，后台只维护条目：弹窗「下载队列」区和页面浮层 HUD 复用同一套展示。
+var rp = h.send({ action: 'queueEnqueue', task: {
+  id: 'p1', page: true, title: 'B站视频', kind: 'merge', url: 'https://upos.example/x',
+  base: 'B站视频', cardKey: 'v:a|a:b', expectedSize: 1000, tabId: 9
+} });
+assert.ok(rp && rp.ok, '页面内任务入队应返回 ok');
+await tick();
+var qp = queueList().filter(function (t) { return t.id === 'p1'; })[0];
+assert.ok(qp, '队列里应有页面内任务');
+assert.strictEqual(qp.status, 'running', '页面内任务入队即 running（执行在内容脚本）');
+assert.strictEqual(qp.page, true, '标记 page');
+assert.ok(!findSent(function (m) { return m.target === 'offscreen' && m.action === 'run' && m.task && m.task.id === 'p1'; }).length,
+  '页面内任务不能交给 offscreen 引擎');
+
+// 进度：内容脚本发 queueProgress → 队列更新并推给页面浮层（HUD 头部）
+h.send({ action: 'queueProgress', taskId: 'p1', percent: 42, label: '下载分片 (48/719)',
+  loaded: 6000000, total: 12000000, speed: 2300000 });
+await tick();
+var qp2 = queueList().filter(function (t) { return t.id === 'p1'; })[0];
+assert.strictEqual(qp2.percent, 42, '百分比更新');
+assert.strictEqual(qp2.label, '下载分片 (48/719)', 'label 原样展示（分片进度）');
+assert.strictEqual(qp2.loaded, 6000000, '带已下载字节');
+assert.strictEqual(qp2.total, 12000000, '带总大小');
+assert.strictEqual(qp2.speed, 2300000, '带速率');
+var dlP = h.tabSent().filter(function (x) { return x.tabId === 9 && x.msg && x.msg.action === 'dlProgress'; });
+assert.ok(dlP.length >= 1 && dlP[dlP.length - 1].msg.percent === 42, '进度要推给发起页面（HUD 头部）');
+
+// 取消：通知内容脚本 cancelJob，并标「正在取消…」
+h.send({ action: 'queueCancel', id: 'p1' });
+var qp3 = queueList().filter(function (t) { return t.id === 'p1'; })[0];
+assert.strictEqual(qp3.cancelling, true, '取消后标正在取消');
+var cj = h.tabSent().filter(function (x) { return x.tabId === 9 && x.msg && x.msg.action === 'cancelJob'; });
+assert.ok(cj.length >= 1 && cj[cj.length - 1].msg.jobId === 'p1', '应通知内容脚本取消该任务');
+h.send({ action: 'queueDone', taskId: 'p1', ok: false, cancelled: true });
+await tick();
+var qp4 = queueList().filter(function (t) { return t.id === 'p1'; })[0];
+assert.strictEqual(qp4.status, 'cancelled', '页面内任务取消 → cancelled');
+assert.strictEqual(qp4.cancelling, false, '取消标记清掉');
+
+// 完成：队列显示完成 + 成品大小；卡片状态由 pageSaveDone 管，这里不覆盖
+var KEYP = 'v:https://x/p-video.m4s|a:https://x/p-audio.m4s';
+h.send({ action: 'queueEnqueue', task: {
+  id: 'p2', page: true, title: 'B站视频2', kind: 'merge', base: 'B站视频2', cardKey: KEYP, tabId: 9
+} });
+await tick();
+h.send({ action: 'queueProgress', taskId: 'p2', percent: 90, label: '正在合并音视频…', loaded: 1000, total: 1000, speed: 0 });
+h.send({ action: 'queueDone', taskId: 'p2', ok: true, filename: 'B站视频2.mp4', fileSize: 2000000 });
+await tick();
+var qp5 = queueList().filter(function (t) { return t.id === 'p2'; })[0];
+assert.strictEqual(qp5.status, 'done', '页面内任务完成 → done');
+assert.strictEqual(qp5.percent, 100, '完成后 100%');
+assert.strictEqual(qp5.fileSize, 2000000, '记录成品大小');
+assert.strictEqual(h.mediaResponse(9).cardStates[KEYP], undefined,
+  '页面内任务的卡片状态由 pageSaveDone 管，队列完成不覆盖（避免把待另存改成已下载）');
+h.send({ action: 'queueClearDone' });
+assert.strictEqual(queueList().length, 0, '清理已完成：页面内任务也清掉');
+
 console.log('所有断言通过 ✔');
 console.log('  入队即拉起 offscreen 引擎（BLOBS 理由），第一个任务立刻 running');
 console.log('  第二个任务排队，不抢跑；第一个完成/失败后自动派发下一个');
@@ -195,5 +253,6 @@ console.log('  进度带已下载字节 / 总大小 / 速率，完成后对齐�
 console.log('  取消：排队的直接标已取消；在跑的通知引擎并在回执后收尾（cancelled，不是 failed）');
 console.log('  取消后迟到的旧回执不会带乱下一个任务；清理已完成包含已取消');
 console.log('  正在跑的任务不许移除；清理已完成只清 done/failed/cancelled');
+console.log('  页面内任务（B站/抖音）也进队列：进度/大小/速率/取消/完成走同一套，且不占 offscreen 执行位');
 process.exit(0);
 })().catch(function (e) { console.error(e); process.exit(1); });

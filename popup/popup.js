@@ -1425,8 +1425,30 @@
     if (cardEl) setCardBusy(cardEl, true);
     showGlobalProgress(1, '准备中…');
     updateJobProgress(jobId, 1, '准备中…');
+    // 页面内任务（B站/抖音）也登记到后台下载队列：弹窗「下载队列」区和页面浮层
+    // HUD 复用同一套展示（进度条 / 已下载·总大小 / 速度 / 剩余 / 取消 / 完成）。
+    // 执行仍在内容脚本里（内容脚本上报 queueProgress、结束时发 queueDone）。
+    chrome.runtime.sendMessage({
+      action: 'queueEnqueue',
+      task: {
+        id: jobId,
+        page: true,
+        title: payload.title || payload.base || payload.filename || '下载任务',
+        kind: payload.mode,
+        url: payload.videoUrl || payload.url || payload.audioUrl || '',
+        base: payload.base || '',
+        filename: payload.filename || '',
+        expectedSize: payload.expectedSize || payload.videoSize || 0,
+        cardKey: payload.cardKey || '',
+        tabId: currentTabId
+      }
+    }, function () {});
     chrome.tabs.sendMessage(currentTabId, Object.assign({ action: 'job', jobId: jobId }, payload), function (resp) {
       if (chrome.runtime.lastError || !resp) {
+        // 页面任务没跑起来：把刚登记的队列条目收尾成失败，别一直挂在「准备中」
+        chrome.runtime.sendMessage({
+          action: 'queueDone', taskId: jobId, ok: false, error: '无法连接页面，请刷新后重试'
+        }, function () {});
         // content script gone — fallback for raw/ts files to chrome.downloads
         if ((payload.mode === 'raw' || payload.mode === 'ts') && payload.url) {
           directDownload(payload.url, payload.filename || (payload.base + (payload.mode === 'ts' ? '.ts' : '')));
@@ -1449,6 +1471,9 @@
         else if (resp.mode === 'navigate') showStatus('ok', '已通过浏览器直接下载');
         else showStatus('ok', '下载已开始');
         updateJobProgress(jobId, 100, '完成');
+      } else if (resp.cancelled) {
+        showStatus('info', '已取消');
+        updateJobProgress(jobId, 0, '已取消');
       } else {
         showStatus('error', resp.error || '任务失败');
         updateJobProgress(jobId, 0, resp.error || '失败');

@@ -148,6 +148,7 @@ function loadBundle(domOpts, pageUrl) {
   var timers = [];
   var pageInfos = [];      // content.js 主动报上来的页面上下文
   var pageSaveMsgs = [];   // 页面内任务成品保存的分块消息（pageSaveBegin/Chunk/End）
+  var allMsgs = [];        // content.js 发给后台的所有消息（jobProgress / queueProgress …）
   var msgHandlers = [];    // content.js 注册的 popup 消息处理器
   var sandbox = {
     // 静音：__mcPageName() 会往控制台打表，测试自己的输出要保持干净
@@ -175,6 +176,7 @@ function loadBundle(domOpts, pageUrl) {
       runtime: {
         lastError: null,
         sendMessage: function (m) {
+          if (m) allMsgs.push(m);
           if (m && m.action === 'pageInfo') pageInfos.push(m);
           if (m && m.action && String(m.action).indexOf('pageSave') === 0) {
             pageSaveMsgs.push(m);
@@ -244,6 +246,7 @@ function loadBundle(domOpts, pageUrl) {
   sandbox._tick = function () { timers.forEach(function (fn) { fn(); }); };
   sandbox._pageInfos = pageInfos;
   sandbox._pageSaveMsgs = pageSaveMsgs;
+  sandbox._allMsgs = allMsgs;
   // 触发一次 popup 的 scan，resolve 成 content.js 最终 sendResponse 的那个对象。
   sandbox._scan = function () {
     return new Promise(function (resolve) {
@@ -801,6 +804,25 @@ return jxScanP.then(function (jxScan) {
     assert.strictEqual(r.cancelled, true, '取消另存为要 resolve 成 cancelled');
   });
 }).then(function () {
+  // ---------- 28. v2.15.7：页面内任务进度也发 queueProgress（弹窗队列 + 浮层展示） ----------
+  var rp = loadBundle({ title: 'B站' }, 'https://www.bilibili.com/video/BV1rp');
+  rp.__mcReport('job-1', 25, '下载分片 (48/719)', { loaded: 6000, total: 12000 });
+  var qm = rp._allMsgs.filter(function (m) { return m && m.action === 'queueProgress'; }).pop();
+  assert.ok(qm, '进度要发 queueProgress 给后台队列');
+  assert.strictEqual(qm.taskId, 'job-1', '队列任务 id 就是 jobId');
+  assert.strictEqual(qm.percent, 25, '带百分比');
+  assert.strictEqual(qm.label, '下载分片 (48/719)', 'label 原样带过去（分片进度）');
+  assert.strictEqual(qm.loaded, 6000, '带已下载字节数（队列显示已下载大小）');
+  assert.strictEqual(qm.total, 12000, '带总大小');
+  assert.ok(typeof qm.speed === 'number', '带速度字段');
+  var jm = rp._allMsgs.filter(function (m) { return m && m.action === 'jobProgress'; }).pop();
+  assert.ok(jm && jm.jobId === 'job-1' && jm.percent === 25, '原有 jobProgress 仍要发（弹窗卡片按钮进度）');
+  // 取消标记后，下一次进度回调要抛取消错误（中止任务）
+  rp.__mcCancelJob('job-1');
+  var threw = false;
+  try { rp.__mcReport('job-1', 50, '继续'); } catch (e) { threw = !!(e && e.cancelled); }
+  assert.strictEqual(threw, true, '取消后 report 要抛 cancelled 错误（中止抓取/合并）');
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  整串内容脚本加载期不抛（抛了后面全不执行，只剩一个孤帧）');
   console.log('  推荐流换片靠 DOM 上的当前视频 id（currentSrc 在抖音上是空的，不能用）');
@@ -817,6 +839,7 @@ return jxScanP.then(function (jxScan) {
   console.log('  切了笔记会报出"什么时候切的"，popup 靠它把上一个视频排除掉');
   console.log('  推荐流（地址栏恒定）靠 DOM 上的当前视频 id 发现换片');
   console.log('  页面内任务成品分块交给扩展保存（不再页面 <a download> 大 blob）');
+  console.log('  页面内任务进度同时发 jobProgress 与 queueProgress（队列展示/取消）');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

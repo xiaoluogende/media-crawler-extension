@@ -914,7 +914,9 @@ function finishQueueTask(taskId, ok, err, extra) {
     } catch (e) {}
   }
   // 节目卡片状态：下载成功 → 金边「已下载」；保存位置被取消 → 金边「待另存」
-  if (t.cardKey) {
+  // 页面内任务（t.page）的卡片状态由内容脚本的 pageSaveDone 管（source:'page'），
+  // 这里不动，避免把「待另存」覆盖成「已下载」。
+  if (t.cardKey && !t.page) {
     if (extra.saveCancelled) {
       setCardState(t.tabId, t.cardKey, {
         status: 'unsaved', source: 'queue', taskId: t.id, filename: t.filename || ''
@@ -925,10 +927,14 @@ function finishQueueTask(taskId, ok, err, extra) {
       });
     }
   }
-  dlRunning = false;
+  // 页面内任务不占 offscreen 的执行位：不能动 dlRunning / 不触发 pumpQueue，
+  // 否则会把正在跑的后台队列任务放行成并发两个。
+  if (!t.page) {
+    dlRunning = false;
+    pumpQueue();
+  }
   saveQueue();
   broadcastQueue();
-  pumpQueue();
 }
 
 function loadQueue() {
@@ -1237,6 +1243,27 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (msg.action === 'queueEnqueue') {
     var qtask = msg.task || {};
     if (!qtask.id) qtask.id = 'q-' + Date.now() + '-' + Math.floor(Math.random() * 1e6);
+    if (qtask.page) {
+      // 页面内任务（B站/抖音）：执行在内容脚本里，后台只维护队列条目 ——
+      // 弹窗「下载队列」区和页面浮层 HUD 复用同一套展示（进度/大小/速度/取消/完成）。
+      // 不占 dlRunning、不进 offscreen pumpQueue。
+      for (var pe = dlQueue.length - 1; pe >= 0; pe--) {
+        if (dlQueue[pe].id === qtask.id) dlQueue.splice(pe, 1);
+      }
+      qtask.status = 'running';
+      qtask.percent = 0;
+      qtask.loaded = 0;
+      qtask.speed = 0;
+      qtask.total = qtask.expectedSize || 0;
+      qtask.label = '准备中…';
+      qtask.createdAt = Date.now();
+      qtask.startedAt = qtask.createdAt;
+      dlQueue.push(qtask);
+      saveQueue();
+      broadcastQueue();
+      sendResponse({ ok: true, id: qtask.id });
+      return;
+    }
     qtask.status = 'queued';
     qtask.percent = 0;
     qtask.loaded = 0;
@@ -1354,6 +1381,20 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       ct.label = '正在取消…';
       saveQueue();
       broadcastQueue();
+      if (ct.page) {
+        // 页面内任务：通知内容脚本取消（下一次进度回调中止抓取）
+        try {
+          chrome.tabs.sendMessage(ct.tabId, { action: 'cancelJob', jobId: ct.id }).catch(function () {});
+        } catch (e) {}
+        cancelTimers[ct.id] = setTimeout(function () {
+          delete cancelTimers[ct.id];
+          if (ct.status === 'running' && ct.cancelling) {
+            finishQueueTask(ct.id, false, '', { cancelled: true });
+          }
+        }, 5000);
+        sendResponse({ ok: true });
+        return;
+      }
       try {
         chrome.runtime.sendMessage({ target: 'offscreen', action: 'cancel', taskId: ct.id }).catch(function () {});
       } catch (e) {}

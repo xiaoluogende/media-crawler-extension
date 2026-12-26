@@ -422,11 +422,20 @@
   // --- On-demand byte fetch with progress, range support and stall watchdog ---
   var NO_DATA_TIMEOUT = 30000; // abort if no byte / no response for 30s
 
+  // 正在进行的 fetch 的 AbortController（用户取消页面内任务时中止）
+  var fetchAborts = {};
+  function abortFetch(requestId) {
+    var c = fetchAborts[requestId];
+    delete fetchAborts[requestId];
+    if (c) { try { c.abort(); } catch (e) {} }
+  }
+
   function fetchBytes(requestId, url, options) {
     options = options || {};
     var credentials = options.credentials === 'omit' ? 'omit' : 'include';
     var controller = null;
     if (typeof AbortController !== 'undefined') controller = new AbortController();
+    if (controller) fetchAborts[requestId] = controller;
     var headers = null;
     if (options.range) {
       headers = new Headers();
@@ -446,6 +455,7 @@
     function finishOk(buf, ct) {
       if (settled) return;
       settled = true;
+      delete fetchAborts[requestId];
       if (watchdog) clearTimeout(watchdog);
       post({
         __MC_TYPE__: 'MC_FETCH_RESULT', requestId: requestId, ok: true,
@@ -490,6 +500,7 @@
         finishOk(ab, ct);
       });
     }).catch(function (e) {
+      delete fetchAborts[requestId];
       if (settled) return;
       settled = true;
       if (watchdog) clearTimeout(watchdog);
@@ -650,6 +661,9 @@
         break;
       case 'MC_FETCH':
         fetchBytes(d.requestId, d.url, { credentials: d.credentials, range: d.range });
+        break;
+      case 'MC_FETCH_ABORT':
+        abortFetch(d.requestId);
         break;
       case 'MC_DETAIL':
         fetchDetail(d.requestId, d.awemeId);
