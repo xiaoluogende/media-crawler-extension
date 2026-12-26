@@ -11,6 +11,9 @@
 'use strict';
 
 var assert = require('assert');
+// offscreen.js 必须在 boot() 之前 require：它会在有 chrome.runtime 时注册 onMessage 监听，
+// 而测试桩的 addListener 只保留最后一个监听器（那是 background.js 的）。
+var O = require('../offscreen/offscreen.js');
 var H = require('./_harness.js');
 
 var h = H.boot();
@@ -127,10 +130,68 @@ h.downloadsCreated({ id: 301, url: 'blob:https://www.bilibili.com/jkl', filename
 h.downloadsChanged({ id: 301, state: { current: 'complete' } });
 assert.strictEqual(cardState(8, KEY7).status, 'done', '迟到的完成应把待另存升级成已下载');
 
+// ---------- 8. v2.15.6：页面内任务成品走扩展保存（分块 → offscreen → 后台下载） ----------
+// B站页面内合并的成品以前在页面里 <a download>，大文件（100MB+）弹另存为会把 Chrome
+// 卡死。现在内容脚本分块发给后台 → offscreen 写 OPFS → 后台 chrome.downloads 保存。
+var KEY8 = 'v:https://x/bv-video.m4s|a:https://x/bv-audio.m4s';
+var r8 = await h.sendAsync({ action: 'pageSaveBegin', saveId: 'ps-1', filename: 'B站视频.mp4', key: KEY8, size: 1234 }, 9);
+await tick();
+assert.ok(r8 && r8.ok, 'pageSaveBegin 应确认 ok');
+var beginMsg = offscreen('saveBegin').pop();
+assert.ok(beginMsg && beginMsg.saveId === 'ps-1' && beginMsg.filename === 'B站视频.mp4',
+  '应转发 saveBegin 给 offscreen（带 saveId 与文件名）');
+var rc = await h.sendAsync({ action: 'pageSaveChunk', saveId: 'ps-1', data: 'AAAA' }, 9);
+await tick();
+assert.ok(rc && rc.ok, 'pageSaveChunk 应确认 ok');
+var chunkMsg = offscreen('saveChunk').pop();
+assert.ok(chunkMsg && chunkMsg.saveId === 'ps-1' && chunkMsg.data === 'AAAA', '应转发 saveChunk 给 offscreen');
+var re = await h.sendAsync({ action: 'pageSaveEnd', saveId: 'ps-1' }, 9);
+await tick();
+assert.ok(re && re.ok, 'pageSaveEnd 应确认 ok');
+assert.ok(offscreen('saveEnd').some(function (m) { return m.saveId === 'ps-1'; }), '应转发 saveEnd 给 offscreen');
+assert.strictEqual(cardState(9, KEY8), null, '保存还没结束不标卡片状态');
+// offscreen 保存完成 → 卡片已下载 + 通知内容脚本
+h.send({ action: 'pageSaveDone', saveId: 'ps-1', ok: true }, -1);
+var st8 = cardState(9, KEY8);
+assert.ok(st8 && st8.status === 'done' && st8.source === 'page', '保存成功 → 卡片标已下载');
+var pd8 = tabMsg(9, 'pageSaveDone');
+assert.ok(pd8.length >= 1 && pd8[pd8.length - 1].msg.ok === true, '应通知内容脚本保存完成（释放 pending）');
+var sw8 = tabMsg(9, 'saveWatchResult');
+assert.ok(sw8.length >= 1 && sw8[sw8.length - 1].msg.ok === true, '应通知内容脚本释放 keptSaves');
+
+// 用户取消另存为 → 卡片待另存
+var KEY9 = 'v:https://x/bv-video2.m4s|a:https://x/bv-audio2.m4s';
+await h.sendAsync({ action: 'pageSaveBegin', saveId: 'ps-2', filename: 'B站视频2.mp4', key: KEY9, size: 10 }, 9);
+await tick();
+h.send({ action: 'pageSaveEnd', saveId: 'ps-2' }, 9);
+await tick();
+h.send({ action: 'pageSaveDone', saveId: 'ps-2', ok: false, cancelled: true }, -1);
+var st9 = cardState(9, KEY9);
+assert.ok(st9 && st9.status === 'unsaved', '取消另存为 → 卡片待另存');
+var pd9 = tabMsg(9, 'pageSaveDone');
+assert.ok(pd9[pd9.length - 1].msg.cancelled === true, '取消要通知内容脚本');
+
+// 失败 → 卡片待另存 + 通知内容脚本错误原因
+var KEY10 = 'v:https://x/bv-video3.m4s|a:https://x/bv-audio3.m4s';
+await h.sendAsync({ action: 'pageSaveBegin', saveId: 'ps-3', filename: 'B站视频3.mp4', key: KEY10, size: 10 }, 9);
+await tick();
+h.send({ action: 'pageSaveEnd', saveId: 'ps-3' }, 9);
+await tick();
+h.send({ action: 'pageSaveDone', saveId: 'ps-3', ok: false, error: '保存失败：磁盘已满' }, -1);
+assert.strictEqual(cardState(9, KEY10).status, 'unsaved', '保存失败 → 待另存');
+var pd10 = tabMsg(9, 'pageSaveDone');
+assert.strictEqual(pd10[pd10.length - 1].msg.error, '保存失败：磁盘已满', '失败原因要回给内容脚本');
+
+// 9. offscreen 的 base64 解码（分块传输用）
+var dec = O.b64ToBytes('AAECAwQ=');
+assert.deepStrictEqual(Array.prototype.slice.call(dec), [0, 1, 2, 3, 4], 'b64ToBytes 要正确解码分块数据');
+assert.strictEqual(O.b64ToBytes('').length, 0, '空块解码为空');
+
 console.log('所有断言通过 ✔');
 console.log('  队列任务完成 → 卡片已下载；保存被取消 → 待另存；另存成功 → 已下载');
 console.log('  移除待另存任务 → 卡片状态清掉');
 console.log('  页面内任务：onCreated/onChanged 观察保存结果，取消或 1.5 秒无下载 → 待另存');
 console.log('  扩展自己的保存不会误配给页面任务；迟到的完成可把待另存升级成已下载');
+console.log('  页面内任务成品分块转发 offscreen 保存，完成/取消/失败都更新卡片并通知内容脚本');
 process.exit(0);
 })().catch(function (e) { console.error(e); process.exit(1); });

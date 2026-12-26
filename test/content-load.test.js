@@ -147,6 +147,7 @@ function loadBundle(domOpts, pageUrl) {
   var clock = Date.now();
   var timers = [];
   var pageInfos = [];      // content.js 主动报上来的页面上下文
+  var pageSaveMsgs = [];   // 页面内任务成品保存的分块消息（pageSaveBegin/Chunk/End）
   var msgHandlers = [];    // content.js 注册的 popup 消息处理器
   var sandbox = {
     // 静音：__mcPageName() 会往控制台打表，测试自己的输出要保持干净
@@ -167,12 +168,29 @@ function loadBundle(domOpts, pageUrl) {
     // content.js 只用 Date.now()，所以给个能推的假时钟就够测"兜底名只缓存两秒"
     Date: { now: function () { return clock; } },
     URL: URL, TextDecoder: TextDecoder, Uint8Array: Uint8Array, ArrayBuffer: ArrayBuffer,
+    btoa: function (str) { return Buffer.from(String(str), 'binary').toString('base64'); },
+    atob: function (str) { return Buffer.from(String(str), 'base64').toString('binary'); },
     fetch: function () { return Promise.reject(new Error('no network in smoke test')); },
     chrome: {
       runtime: {
         lastError: null,
         sendMessage: function (m) {
           if (m && m.action === 'pageInfo') pageInfos.push(m);
+          if (m && m.action && String(m.action).indexOf('pageSave') === 0) {
+            pageSaveMsgs.push(m);
+            if (m.action === 'pageSaveEnd') {
+              var doneMsg = domOpts.pageSaveDone || { ok: true };
+              setTimeout(function () {
+                msgHandlers.forEach(function (fn) {
+                  fn({
+                    action: 'pageSaveDone', saveId: m.saveId,
+                    ok: !!doneMsg.ok, cancelled: !!doneMsg.cancelled, error: doneMsg.error || ''
+                  }, null, function () {});
+                });
+              }, 0);
+            }
+            return Promise.resolve({ ok: true });
+          }
           return Promise.resolve();
         },
         onMessage: { addListener: function (fn) { msgHandlers.push(fn); } }
@@ -225,6 +243,7 @@ function loadBundle(domOpts, pageUrl) {
   // 跑一次 content.js 注册的轮询回调（地址栏比对）。
   sandbox._tick = function () { timers.forEach(function (fn) { fn(); }); };
   sandbox._pageInfos = pageInfos;
+  sandbox._pageSaveMsgs = pageSaveMsgs;
   // 触发一次 popup 的 scan，resolve 成 content.js 最终 sendResponse 的那个对象。
   sandbox._scan = function () {
     return new Promise(function (resolve) {
@@ -752,6 +771,36 @@ return jxScanP.then(function (jxScan) {
   assert.strictEqual(hit.awemeAtCapture, '7703222736834923818',
     '归属直接用它自带的 aweme_id，不靠时间推断');
 }).then(function () {
+  // ---------- 27. v2.15.6：页面内任务成品经扩展分块保存 ----------
+  // B站页面内合并的成品不再在页面里 <a download>（大 blob 弹另存为会把 Chrome 卡死），
+  // 而是分块 base64 交给后台 → offscreen 写 OPFS → 后台 chrome.downloads 保存。
+  var sv = loadBundle({ title: 'B站' }, 'https://www.bilibili.com/video/BV1test');
+  var big = new Uint8Array(2 * 1024 * 1024 + 123);
+  for (var bi = 0; bi < big.length; bi++) big[bi] = bi % 251;
+  return sv.__mcSaveViaExtension('B站视频.mp4', big.buffer, 'video/mp4', 'k1').then(function (r) {
+    assert.strictEqual(r.ok, true, '扩展保存成功要 resolve ok');
+    var msgs = sv._pageSaveMsgs;
+    assert.strictEqual(msgs[0].action, 'pageSaveBegin', '先发 pageSaveBegin');
+    assert.strictEqual(msgs[0].filename, 'B站视频.mp4', 'begin 带文件名');
+    assert.strictEqual(msgs[0].key, 'k1', 'begin 带卡片 key（后台据此更新卡片状态）');
+    assert.strictEqual(msgs[0].size, big.length, 'begin 带总字节数');
+    var chunks = msgs.filter(function (m) { return m.action === 'pageSaveChunk'; });
+    assert.strictEqual(chunks.length, 3, '2MB+123 字节按 1MB 分 3 块发送');
+    var joined = Buffer.concat(chunks.map(function (c) { return Buffer.from(c.data, 'base64'); }));
+    assert.strictEqual(joined.length, big.length, '分块拼起来字节数一致');
+    assert.ok(joined[0] === 0 && joined[1] === 1 && joined[big.length - 1] === (big.length - 1) % 251,
+      '分块内容与原始 buffer 完全一致');
+    assert.strictEqual(msgs[msgs.length - 1].action, 'pageSaveEnd', '最后发 pageSaveEnd');
+  });
+}).then(function () {
+  // 用户取消另存为：后台回 pageSaveDone cancelled → resolve 成 cancelled（任务完成，卡片待另存）
+  var sv2 = loadBundle({ title: 'B站', pageSaveDone: { ok: false, cancelled: true } },
+    'https://www.bilibili.com/video/BV1test2');
+  return sv2.__mcSaveViaExtension('x.mp4', new Uint8Array(16).buffer, 'video/mp4', 'k2').then(function (r) {
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.cancelled, true, '取消另存为要 resolve 成 cancelled');
+  });
+}).then(function () {
   console.log('所有断言通过 ✔');
   console.log('  整串内容脚本加载期不抛（抛了后面全不执行，只剩一个孤帧）');
   console.log('  推荐流换片靠 DOM 上的当前视频 id（currentSrc 在抖音上是空的，不能用）');
@@ -767,6 +816,7 @@ return jxScanP.then(function (jxScan) {
   console.log('  常规站点：og → JSON-LD → twitter → meta name 逐路兜底，坏 JSON 不炸');
   console.log('  切了笔记会报出"什么时候切的"，popup 靠它把上一个视频排除掉');
   console.log('  推荐流（地址栏恒定）靠 DOM 上的当前视频 id 发现换片');
+  console.log('  页面内任务成品分块交给扩展保存（不再页面 <a download> 大 blob）');
   process.exit(0);
 }).catch(function (e) {
   console.error(e);

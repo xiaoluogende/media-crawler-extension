@@ -64,6 +64,21 @@
         sendResponse({ ok: true });
         discardTask(msg.taskId);
       }
+      if (msg.action === 'saveBegin') {
+        sendResponse({ ok: true });
+        bufSaveBegin(msg.saveId, msg.filename);
+        return;
+      }
+      if (msg.action === 'saveChunk') {
+        sendResponse({ ok: true });
+        bufSaveChunk(msg.saveId, msg.data);
+        return;
+      }
+      if (msg.action === 'saveEnd') {
+        sendResponse({ ok: true });
+        bufSaveEnd(msg.saveId);
+        return;
+      }
     });
   }
 
@@ -341,6 +356,81 @@
     });
   }
 
+  // ---- 页面内任务（B站/抖音）的成品保存 ----
+  // 内容脚本把成品分块（base64）传过来 → 写进 OPFS 临时文件 → 生成扩展同源 blob URL
+  // → 走 saveBlobUrl（后台 chrome.downloads 保存并等落盘/取消）。
+  // 为什么不在页面里 <a download>：大文件（100MB+）页面 blob 弹另存为会把 Chrome
+  // 主进程卡死（B站实测「Google Chrome 未响应」）；offscreen 里同源 blob 走后台
+  // chrome.downloads 不会卡（队列路径 v2.15.5 已验证）。
+  var bufSaves = {};   // saveId -> { chain, sink, filename, bytes, error }
+
+  function b64ToBytes(b64) {
+    var bin = atob(String(b64 || ''));
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bufSaveBegin(saveId, filename) {
+    if (!saveId || bufSaves[saveId]) return;
+    var rec = { saveId: saveId, filename: filename || 'media', bytes: 0, sink: null, error: '' };
+    bufSaves[saveId] = rec;
+    rec.chain = opfsSink('mc-save-' + saveId + '.bin').then(function (s) {
+      rec.sink = s;
+      if (!s) throw new Error('当前浏览器不支持 OPFS，无法保存');
+    }).catch(function (e) {
+      rec.error = String(e && e.message || e);
+    });
+  }
+
+  function bufSaveChunk(saveId, data) {
+    var rec = bufSaves[saveId];
+    if (!rec) return;
+    rec.chain = rec.chain.then(function () {
+      if (rec.error || !rec.sink) return;
+      var u8 = b64ToBytes(data);
+      rec.sink.write(u8);
+      rec.bytes += u8.length;
+    }).catch(function (e) {
+      rec.error = String(e && e.message || e);
+    });
+  }
+
+  function bufSaveEnd(saveId) {
+    var rec = bufSaves[saveId];
+    if (!rec) return;
+    delete bufSaves[saveId];
+    rec.chain = rec.chain.then(function () {
+      if (rec.error || !rec.sink) throw new Error(rec.error || '无法写入临时文件');
+      return rec.sink.close();
+    }).then(function (written) {
+      return rec.sink.file().then(function (file) { return { file: file, written: written }; });
+    }).then(function (res) {
+      var file = res.file;
+      if (!file || !file.size) throw new Error('保存内容为空（0 字节）');
+      var blobUrl = URL.createObjectURL(file);
+      return readSaveOptions().then(function (saveOpts) {
+        return saveBlobUrl(blobUrl, rec.filename, saveOpts);
+      }).then(function (sr) {
+        setTimeout(function () {
+          try { URL.revokeObjectURL(blobUrl); } catch (e) {}
+          try { rec.sink.remove(); } catch (e) {}
+        }, 600000);
+        if (sr.cancelled) return { ok: false, cancelled: true };
+        if (!sr.ok) throw new Error('保存失败：' + (sr.error || '未知'));
+        return { ok: true, fileSize: file.size };
+      });
+    }).then(function (r) {
+      post({ action: 'pageSaveDone', saveId: saveId, ok: !!r.ok, cancelled: !!r.cancelled, error: '' });
+    }).catch(function (e) {
+      try { if (rec.sink) rec.sink.remove(); } catch (x) {}
+      post({
+        action: 'pageSaveDone', saveId: saveId, ok: false, cancelled: false,
+        error: String(e && e.message || e)
+      });
+    });
+  }
+
   // ---- 跑一个任务 ----
   function runTask(task) {
     var id = task.id;
@@ -556,6 +646,7 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       extOf: extOf, fetchText: fetchText, fetchBuffer: fetchBuffer,
+      b64ToBytes: b64ToBytes,
       createRateMeter: createRateMeter, isUserCancelError: isUserCancelError,
       normalizeSubdir: normalizeSubdir, applySubdir: applySubdir
     };

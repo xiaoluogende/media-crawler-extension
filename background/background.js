@@ -730,6 +730,9 @@ function clearUnsavedCardByTask(tabId, taskId) {
 var saveWatches = [];
 var internalSaves = [];   // offscreen 自己的保存（chrome.downloads / anchor），别误配给页面任务
 var watchSeq = 0;
+// 页面内任务（B站/抖音）成品的扩展保存：saveId -> { tabId, key, filename, at }
+// 内容脚本把成品分块发给后台 → 转发 offscreen 写 OPFS → 后台 chrome.downloads 保存。
+var pageSaves = {};
 
 function baseNameOf(p) {
   var t = String(p || '').replace(/\\/g, '/');
@@ -948,6 +951,84 @@ function loadQueue() {
 try { loadQueue(); } catch (e) {}
 
 chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+  // ---- 页面内任务（B站/抖音）的扩展保存 ----
+  // 内容脚本分块把成品传过来：offscreen 写 OPFS 后生成扩展同源 blob URL，再交给
+  // 后台 chrome.downloads 保存（等落盘/取消）。页面里 <a download> 大 blob 弹另存为
+  // 会把 Chrome 卡死，所以这里不再走页面保存。
+  if (msg.action === 'pageSaveBegin') {
+    var psTab = sender && sender.tab ? sender.tab.id : -1;
+    if (psTab < 0 || !msg.saveId) { sendResponse({ ok: false, error: '缺少页面上下文' }); return; }
+    var psNow = Date.now();
+    Object.keys(pageSaves).forEach(function (k) {
+      if (psNow - pageSaves[k].at > 15 * 60000) delete pageSaves[k];
+    });
+    pageSaves[msg.saveId] = {
+      tabId: psTab, key: msg.key || '', filename: msg.filename || '', at: psNow
+    };
+    ensureOffscreen().then(function () {
+      return chrome.runtime.sendMessage({
+        target: 'offscreen', action: 'saveBegin',
+        saveId: msg.saveId, filename: msg.filename || ''
+      });
+    }).then(function () {
+      sendResponse({ ok: true });
+    }).catch(function (e) {
+      delete pageSaves[msg.saveId];
+      sendResponse({ ok: false, error: String(e && e.message || e) });
+    });
+    return true;
+  }
+  if (msg.action === 'pageSaveChunk') {
+    chrome.runtime.sendMessage({
+      target: 'offscreen', action: 'saveChunk', saveId: msg.saveId, data: msg.data
+    }).then(function () {
+      sendResponse({ ok: true });
+    }).catch(function (e) {
+      sendResponse({ ok: false, error: String(e && e.message || e) });
+    });
+    return true;
+  }
+  if (msg.action === 'pageSaveEnd') {
+    chrome.runtime.sendMessage({
+      target: 'offscreen', action: 'saveEnd', saveId: msg.saveId
+    }).then(function () {
+      sendResponse({ ok: true });
+    }).catch(function (e) {
+      sendResponse({ ok: false, error: String(e && e.message || e) });
+    });
+    return true;
+  }
+  if (msg.action === 'pageSaveDone') {
+    // offscreen 保存完成 / 用户取消另存为：更新卡片状态并通知内容脚本
+    var psv = pageSaves[msg.saveId];
+    if (psv) {
+      delete pageSaves[msg.saveId];
+      if (psv.tabId >= 0) {
+        if (psv.key) {
+          setCardState(psv.tabId, psv.key, {
+            status: msg.ok ? 'done' : 'unsaved',
+            source: 'page',
+            key: psv.key,
+            filename: psv.filename || ''
+          });
+        }
+        try {
+          chrome.tabs.sendMessage(psv.tabId, {
+            action: 'pageSaveDone', saveId: msg.saveId, ok: !!msg.ok,
+            cancelled: !!msg.cancelled, error: msg.error || ''
+          }).catch(function () {});
+          if (psv.key) {
+            chrome.tabs.sendMessage(psv.tabId, {
+              action: 'saveWatchResult', key: psv.key, ok: !!msg.ok, cancelled: !msg.ok
+            }).catch(function () {});
+          }
+        } catch (e) {}
+      }
+    }
+    sendResponse({ ok: true });
+    return;
+  }
+
   // ---- 页面内任务的保存监视 ----
   if (msg.action === 'saveWatch') {
     var wtab = sender && sender.tab ? sender.tab.id : -1;

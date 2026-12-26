@@ -111,6 +111,12 @@ function boot() {
       captured.onMessage(m, { tab: { id: tabId === undefined ? 1 : tabId } }, function (resp) { out = resp; });
       return out;
     },
+    // 异步 sendResponse（返回 true 的消息）：等 sendResponse 被调用后 resolve
+    sendAsync: function (m, tabId) {
+      return new Promise(function (resolve) {
+        captured.onMessage(m, { tab: { id: tabId === undefined ? 1 : tabId } }, function (resp) { resolve(resp); });
+      });
+    },
     offscreen: function () { return captured.offscreen; },
     // 模拟 chrome.downloads 事件（页面内任务的保存监视用）
     downloadsCreated: function (item) { if (captured.onCreated) captured.onCreated(item); },

@@ -1660,13 +1660,17 @@
   }
 
   // ---- 页面内任务（B站/抖音）的保存 + 可另存 ----
-  // 这些任务的成品 buffer 在内容脚本里，保存走页面上下文 <a download>（不走 offscreen
-  // 队列）。保存前先把 buffer 记进 keptSaves，并让后台盯这次下载：
-  //   - 下载完成 → 后台发 saveWatchResult(ok) → 删掉缓存，释放内存
-  //   - 用户在另存为窗口点了取消 → 后台发 saveWatchResult(cancelled) → 保留 buffer；
+  // 成品 buffer 在内容脚本里。保存不再走页面上下文 <a download>（大文件 100MB+ 的
+  // 页面 blob 弹另存为会把 Chrome 主进程卡死 —— B站实测「Google Chrome 未响应」），
+  // 而是分块发给后台 → offscreen 写 OPFS → 后台 chrome.downloads 保存（与队列
+  // 同一条已验证的保存路径，等真正落盘/取消才回结果）：
+  //   - 成功 → 后台发 saveWatchResult(ok) → 删掉 keptSaves，释放内存
+  //   - 用户取消另存为 → 后台发 saveWatchResult(cancelled) → 保留 buffer；
   //     弹窗卡片显示「另存」，点它通过 resaveKept 重新保存，不用重新下载
+  // 扩展保存通道不可用（offscreen 创建失败等）时才回退原来的页面保存。
   var keptSaves = {};
   var KEPT_MAX = 2;
+  var pendingPageSaves = {};
 
   function trimKeptSaves() {
     var keys = Object.keys(keptSaves);
@@ -1675,16 +1679,120 @@
     }
   }
 
+  // chrome.runtime.sendMessage 的 Promise 包装（兼容 callback / Promise 两种桩）
+  function sendBgMsg(msg) {
+    return new Promise(function (resolve) {
+      var done = false;
+      function fin(r) { if (!done) { done = true; resolve(r); } }
+      try {
+        var ret = chrome.runtime.sendMessage(msg, function (resp) {
+          var err = chrome.runtime.lastError;
+          if (err) { fin({ ok: false, error: err.message }); return; }
+          fin(resp || { ok: true });
+        });
+        if (ret && typeof ret.then === 'function') {
+          ret.then(function (r) {
+            if (r !== undefined) fin(r);
+          }, function (e) {
+            fin({ ok: false, error: String(e && e.message || e) });
+          });
+        }
+      } catch (e) {
+        fin({ ok: false, error: String(e && e.message || e) });
+      }
+    });
+  }
+
+  // Uint8Array 切片 → base64（分 32KB 子块，避免 apply 参数过多爆栈）
+  function bytesToB64(u8, start, end) {
+    var STEP = 0x8000;
+    var parts = [];
+    for (var i = start; i < end; i += STEP) {
+      var sub = u8.subarray(i, Math.min(end, i + STEP));
+      parts.push(String.fromCharCode.apply(null, sub));
+    }
+    return btoa(parts.join(''));
+  }
+
+  // 把成品交给后台/offscreen 保存。resolve({ok:true}) 或 {ok:false, cancelled:true}；
+  // 通道不可用时 reject（err.noChannel=true，调用方回退页面保存）。
+  function saveViaExtension(filename, buffer, mime, key) {
+    var saveId = 'ps-' + Date.now() + '-' + Math.floor(Math.random() * 1e6);
+    var u8 = (buffer && typeof buffer.subarray === 'function') ? buffer : new Uint8Array(buffer);
+    var total = u8.length;
+    var CHUNK = 1024 * 1024;   // 每块 1MB 原始字节 → base64 约 1.4MB 一条消息
+
+    var waiter = new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        if (pendingPageSaves[saveId]) {
+          delete pendingPageSaves[saveId];
+          reject(new Error('保存超时（等待保存位置选择）'));
+        }
+      }, 12 * 60 * 1000);
+      pendingPageSaves[saveId] = {
+        resolve: function (r) { clearTimeout(timer); resolve(r); },
+        reject: function (e) { clearTimeout(timer); reject(e); }
+      };
+    });
+    waiter.catch(function () {});   // 通道失败提前退出时，避免未处理拒绝
+
+    function sendChunks() {
+      var pos = 0;
+      function next() {
+        if (pos >= total) return Promise.resolve();
+        var end = Math.min(total, pos + CHUNK);
+        var data = bytesToB64(u8, pos, end);
+        pos = end;
+        return sendBgMsg({ action: 'pageSaveChunk', saveId: saveId, data: data }).then(function (r) {
+          if (r && r.ok === false) throw new Error((r && r.error) || '保存数据发送失败');
+          // 每块之间让出主线程：B站页面很重，别让编码卡住页面
+          return new Promise(function (res) { setTimeout(res, 0); });
+        }).then(next);
+      }
+      return next();
+    }
+
+    return sendBgMsg({
+      action: 'pageSaveBegin', saveId: saveId,
+      filename: filename, size: total, key: key || ''
+    }).then(function (r) {
+      if (!r || r.ok === false) {
+        var e = new Error((r && r.error) || '扩展保存通道不可用');
+        e.noChannel = true;
+        throw e;
+      }
+      return sendChunks();
+    }).then(function () {
+      return sendBgMsg({ action: 'pageSaveEnd', saveId: saveId });
+    }).then(function (r) {
+      if (!r || r.ok === false) throw new Error((r && r.error) || '保存数据发送失败');
+      return waiter;
+    }).catch(function (e) {
+      var p = pendingPageSaves[saveId];
+      if (p) { delete pendingPageSaves[saveId]; p.reject(e); }
+      throw e;
+    });
+  }
+  window.__mcSaveViaExtension = saveViaExtension;
+
   function pageSave(job, filename, buffer, mime) {
-    // 没有 cardKey（「其他媒体资源」列表里直接点的下载）没有卡片可展示「另存」，保持原样
-    if (!job || !job.cardKey) return mainSave(filename, buffer, mime);
-    var key = job.cardKey;
-    keptSaves[key] = { buffer: buffer, mime: mime, filename: filename, at: Date.now() };
-    trimKeptSaves();
-    try {
-      chrome.runtime.sendMessage({ action: 'saveWatch', key: key, filename: filename }).catch(function () {});
-    } catch (e) {}
-    return mainSave(filename, buffer, mime);
+    var key = (job && job.cardKey) || '';
+    if (key) {
+      keptSaves[key] = { buffer: buffer, mime: mime, filename: filename, at: Date.now() };
+      trimKeptSaves();
+    }
+    return saveViaExtension(filename, buffer, mime, key).then(function (r) {
+      return r;   // ok:true 或 cancelled:true（取消另存为：任务完成，卡片待另存）
+    }).catch(function (err) {
+      if (!err || !err.noChannel) throw err;
+      // 扩展保存通道不可用 → 回退页面保存（旧行为，仍用 saveWatch 跟踪）
+      if (key) {
+        try {
+          chrome.runtime.sendMessage({ action: 'saveWatch', key: key, filename: filename }).catch(function () {});
+        } catch (e) {}
+      }
+      return mainSave(filename, buffer, mime);
+    });
   }
 
   function mainNavigate(url, filename) {
@@ -2403,6 +2511,18 @@
       return;
     }
 
+    if (msg.action === 'pageSaveDone') {
+      // 后台/offscreen 保存结束：成功 / 用户取消另存为 / 失败
+      var psp = pendingPageSaves[msg.saveId];
+      if (psp) {
+        delete pendingPageSaves[msg.saveId];
+        if (msg.ok) psp.resolve({ ok: true, cancelled: false });
+        else if (msg.cancelled) psp.resolve({ ok: false, cancelled: true });
+        else psp.reject(new Error(msg.error || '保存失败'));
+      }
+      return;
+    }
+
     if (msg.action === 'saveWatchResult') {
       // 后台确认保存成功 → 释放 buffer；取消/失败 → 留着等「另存」
       if (msg.ok && msg.key) delete keptSaves[msg.key];
@@ -2416,12 +2536,20 @@
         sendResponse({ ok: false, error: '下载内容已失效（页面刷新或内存已释放），请重新下载' });
         return;
       }
-      try {
-        chrome.runtime.sendMessage({ action: 'saveWatch', key: msg.key, filename: ks.filename }).catch(function () {});
-      } catch (e) {}
-      mainSave(ks.filename, ks.buffer, ks.mime).then(function () {
-        sendResponse({ ok: true });
+      saveViaExtension(ks.filename, ks.buffer, ks.mime, msg.key).then(function (r) {
+        sendResponse({ ok: true, cancelled: !!(r && r.cancelled) });
       }, function (e) {
+        if (e && e.noChannel) {
+          try {
+            chrome.runtime.sendMessage({ action: 'saveWatch', key: msg.key, filename: ks.filename }).catch(function () {});
+          } catch (x) {}
+          mainSave(ks.filename, ks.buffer, ks.mime).then(function () {
+            sendResponse({ ok: true });
+          }, function (e2) {
+            sendResponse({ ok: false, error: (e2 && e2.message) || '保存失败' });
+          });
+          return;
+        }
         sendResponse({ ok: false, error: (e && e.message) || '保存失败' });
       });
       return true;
